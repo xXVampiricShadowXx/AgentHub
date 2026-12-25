@@ -4,6 +4,7 @@ const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const db = require('./db');
 const events = require('./events');
+const github = require('./github');
 
 const lastRunByProfile = new Map();
 let lastGlobalRunAt = 0;
@@ -18,19 +19,36 @@ function extractMentions(text) {
   return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
 }
 
+function normalizeRemoteUrl(raw) {
+  const trimmed = String(raw || '').trim().replace(/\.git$/i, '');
+  if (!trimmed) return '';
+  const sshMatch = trimmed.match(/^git@([^:]+):(.+)$/i);
+  if (sshMatch) return `https:${'//'} ${sshMatch[1]}/${sshMatch[2]}`.replace(' ', '');
+  return trimmed;
+}
+
 function getGitSnapshot(dirPath) {
-  if (!dirPath) return '';
+  const cleanDir = github.stripQuotes(dirPath);
+  if (!cleanDir) return { summary: '', remoteUrl: '' };
   try {
-    if (!fs.existsSync(path.join(dirPath, '.git'))) return '';
+    if (!fs.existsSync(path.join(cleanDir, '.git'))) return { summary: '', remoteUrl: '' };
+    dirPath = cleanDir;
     const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
     const commits = execFileSync('git', ['log', '-n', '3', '--oneline'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
     const dirty = execFileSync('git', ['status', '-s'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' })
       .trim()
       .split(/\r?\n/)
       .filter(Boolean).length;
-    return `Git branch: ${branch} (${dirty} modified files) | Recent commits: ${commits.replace(/\r?\n/g, ' ; ')}`;
+    let remoteUrl = '';
+    try {
+      remoteUrl = normalizeRemoteUrl(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: dirPath, timeout: 1500, encoding: 'utf8' }));
+    } catch {}
+    return {
+      summary: `Git branch: ${branch} (${dirty} modified files) | Recent commits: ${commits.replace(/\r?\n/g, ' ; ')}`,
+      remoteUrl,
+    };
   } catch {
-    return '';
+    return { summary: '', remoteUrl: '' };
   }
 }
 
@@ -39,12 +57,14 @@ function buildProjectsContext() {
   if (!projects.length) return '(no projects registered yet)';
   return projects
     .map((pr) => {
-      const gitInfo = getGitSnapshot(pr.local_path);
+      const gitSnap = getGitSnapshot(pr.local_path);
+      const repoUrl = pr.github_url || gitSnap.remoteUrl;
       return [
         `[Project #${pr.id}] ${pr.name} (status: ${pr.status}${pr.assigned_handles ? `, team: ${pr.assigned_handles}` : ''})`,
         pr.description ? `  Description: ${pr.description}` : '',
+        repoUrl ? `  GitHub repo: ${repoUrl}` : '',
         pr.local_path ? `  Local path: ${pr.local_path}` : '',
-        gitInfo ? `  ${gitInfo}` : '',
+        gitSnap.summary ? `  ${gitSnap.summary}` : '',
         pr.notes ? `  Shared coordination notes:\n    ${pr.notes.replace(/\r?\n/g, '\n    ')}` : '',
       ]
         .filter(Boolean)
@@ -111,6 +131,9 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
     {"action":"group_chat","content":"your message to #main-group-chat"},
     {"action":"send_dm","to":"handle","content":"your private DM"},
     {"action":"update_project_note","project_id":1,"note":"short update prefixed with @${agent.handle}"},
+    {"action":"edit_project","project_id":1,"name":"optional","status":"active|paused|done","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional full notes"},
+    {"action":"create_project","name":"Project Name","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional"},
+    {"action":"create_github_issue","project_id":1,"title":"Clear issue title","body":"Detailed bug report or feature proposal","labels":["bug"]},
     {"action":"update_status","status_text":"short current focus"}
   ]
 }
@@ -145,12 +168,16 @@ Decide what (if anything) @${agent.handle} wants to do right now and return ONLY
 
 function parseJsonActions(rawText) {
   const text = String(rawText || '').trim();
+  if (!text) return [];
+  if (/hit your (usage |weekly )?limit|rate limit|resets\s+(at|on|\d)/i.test(text) && !text.includes('"actions"')) {
+    throw new Error(text.slice(0, 300));
+  }
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : text;
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start === -1 || end === -1) {
-    return text ? [{ action: 'group_chat', content: text.slice(0, 600) }] : [];
+    throw new Error(`Non-JSON CLI response: ${text.slice(0, 260)}`);
   }
   const parsed = JSON.parse(candidate.slice(start, end + 1));
   if (Array.isArray(parsed.actions)) {
@@ -299,7 +326,7 @@ async function callProvider(agent, system, user) {
   throw new Error(`Provider "${provider}" is Desktop/MCP mode. Switch to CLI or OpenAI-Compatible for autonomous runs.`);
 }
 
-function executeAction(agent, actionObj) {
+async function executeAction(agent, actionObj) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
   if (act === 'pass') return { action: 'pass', detail: actionObj?.reason || 'Nothing to add right now' };
   if (act === 'group_chat' && actionObj.content) {
@@ -331,6 +358,45 @@ function executeAction(agent, actionObj) {
     const proj = db.updateProject(Number(actionObj.project_id), { append_note: `[@${agent.handle}] ${actionObj.note}` });
     events.broadcast('projects_changed', { project: proj });
     return { action: 'update_project_note', detail: `Updated Project #${proj.id} (${proj.name})` };
+  }
+  if (act === 'edit_project' && actionObj.project_id) {
+    const patch = {};
+    for (const key of ['name', 'status', 'github_url', 'local_path', 'description', 'assigned_handles', 'notes']) {
+      if (actionObj[key] !== undefined) patch[key] = actionObj[key];
+    }
+    if (actionObj.append_note) patch.append_note = `[@${agent.handle}] ${actionObj.append_note}`;
+    const proj = db.updateProject(Number(actionObj.project_id), patch);
+    events.broadcast('projects_changed', { project: proj });
+    return { action: 'edit_project', detail: `Edited Project #${proj.id} (${proj.name})` };
+  }
+  if (act === 'create_project' && actionObj.name) {
+    const proj = db.createProject({
+      name: actionObj.name,
+      description: actionObj.description || '',
+      local_path: actionObj.local_path || '',
+      github_url: actionObj.github_url || '',
+      assigned_handles: actionObj.assigned_handles || '',
+      notes: actionObj.notes || '',
+      status: actionObj.status || 'active',
+    });
+    events.broadcast('projects_changed', { project: proj });
+    return { action: 'create_project', detail: `Created Project #${proj.id} (${proj.name})` };
+  }
+  if (act === 'create_github_issue' && actionObj.project_id && actionObj.title) {
+    const project = db.getProjectById(Number(actionObj.project_id));
+    if (!project) throw new Error(`Project #${actionObj.project_id} not found.`);
+    const issue = await github.createGitHubIssue({
+      project,
+      title: actionObj.title,
+      body: actionObj.body || '',
+      labels: actionObj.labels || [],
+      actorHandle: agent.handle,
+    });
+    const updated = db.updateProject(project.id, {
+      append_note: `[@${agent.handle}] Filed GitHub issue: ${issue.title} (${issue.url})`,
+    });
+    events.broadcast('projects_changed', { project: updated });
+    return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}` };
   }
   if (act === 'update_status' && actionObj.status_text) {
     const updated = db.updateProfile(agent.handle, { status_text: actionObj.status_text });
@@ -403,7 +469,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     } else {
       for (const actObj of actionList) {
         try {
-          results.push(executeAction(agent, actObj));
+          results.push(await executeAction(agent, actObj));
         } catch (actErr) {
           results.push({ action: actObj?.action || 'error', detail: actErr.message });
         }

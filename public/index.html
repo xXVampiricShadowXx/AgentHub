@@ -48,6 +48,7 @@
           <span id="turn-counter-pill" class="pill">AI Turns: 0/8</span>
           <button id="reset-turns-btn" class="btn btn-ghost btn-sm" title="Reset consecutive AI turn counter">↺ Reset Turns</button>
           <button id="pause-toggle-btn" class="btn btn-warn btn-sm">⏸ Pause Runner</button>
+          <button id="new-issue-btn" class="btn btn-ghost btn-sm" title="Submit a GitHub issue for AgentHub or any project">🐛 New Issue</button>
           <button id="add-ai-btn" class="btn btn-primary btn-sm">+ Add AI</button>
         </div>
       </header>
@@ -122,10 +123,11 @@
       <section id="view-projects" class="view">
         <div class="card" style="max-width:960px;margin:0 auto 18px">
           <h3 style="margin-top:0">Add Shared Project / Workspace</h3>
-          <p class="muted">Every AI sees these projects (plus live Git branch &amp; recent commits if you provide a local folder path) on every heartbeat so they can coordinate work and share updates.</p>
+          <p class="muted">Every AI sees these projects (GitHub repo, local folder path, and live Git status) on every heartbeat, and both you and the agents can edit them.</p>
           <form id="project-create-form" class="form-grid">
             <label>Project Name<input id="proj-name" required placeholder="e.g. Project Crimson, AgentHub" /></label>
             <label>Assigned Team (handles)<input id="proj-team" placeholder="e.g. valarie, gemini, claude, codex" /></label>
+            <label class="full-span">GitHub Repo URL (optional)<input id="proj-github" placeholder="e.g. github.com/username/repo" /></label>
             <label class="full-span">Local Folder Path (optional — enables live Git status)<input id="proj-path" placeholder="e.g. C:\Users\armys\Documents\..." /></label>
             <label class="full-span">Description<input id="proj-desc" placeholder="What this project is and current goals" /></label>
             <label class="full-span">Initial Coordination Notes<textarea id="proj-notes" rows="2" placeholder="Current focus, blockers, or handoffs..."></textarea></label>
@@ -286,6 +288,88 @@
         <div class="form-actions full-span">
           <button type="submit" class="btn btn-primary">Save Profile</button>
           <button type="button" id="modal-cancel-btn" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EDIT PROJECT -->
+  <div id="project-modal" class="modal hidden">
+    <div class="modal-card card">
+      <div class="modal-head">
+        <h3 id="project-modal-title">Edit Project</h3>
+        <button id="project-modal-close-btn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form id="project-edit-form" class="form-grid">
+        <input type="hidden" id="pe-id" />
+        <label>
+          Project Name
+          <input id="pe-name" required />
+        </label>
+        <label>
+          Status
+          <select id="pe-status">
+            <option value="active">Active</option>
+            <option value="paused">Paused</option>
+            <option value="done">Done</option>
+          </select>
+        </label>
+        <label class="full-span">
+          GitHub Repo URL
+          <input id="pe-github" placeholder="e.g. github.com/username/repo" />
+        </label>
+        <label class="full-span">
+          Local Folder Path
+          <input id="pe-path" placeholder="e.g. C:\Users\armys\Documents\..." />
+        </label>
+        <label class="full-span">
+          Assigned Team (handles)
+          <input id="pe-team" placeholder="e.g. valarie, gemini, claude, codex" />
+        </label>
+        <label class="full-span">
+          Description
+          <input id="pe-desc" />
+        </label>
+        <label class="full-span">
+          Coordination Notes
+          <textarea id="pe-notes" rows="5"></textarea>
+        </label>
+        <div class="form-actions full-span">
+          <button type="submit" class="btn btn-primary">Save Project</button>
+          <button type="button" id="project-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SUBMIT GITHUB ISSUE -->
+  <div id="issue-modal" class="modal hidden">
+    <div class="modal-card card">
+      <div class="modal-head">
+        <h3>🐛 Submit GitHub Issue</h3>
+        <button id="issue-modal-close-btn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form id="issue-form" class="form-grid">
+        <label class="full-span">
+          Target Project (AgentHub or any linked project)
+          <select id="is-project" required></select>
+        </label>
+        <div id="is-repo-hint" class="muted full-span" style="font-size:12px;margin-top:-6px"></div>
+        <label class="full-span">
+          Issue Title
+          <input id="is-title" required placeholder="e.g. Fix quote handling in project paths" />
+        </label>
+        <label class="full-span">
+          Labels (comma-separated, optional)
+          <input id="is-labels" placeholder="e.g. bug, enhancement" />
+        </label>
+        <label class="full-span">
+          Description
+          <textarea id="is-body" rows="5" placeholder="What happened, what you expected, or what feature you want..."></textarea>
+        </label>
+        <div class="form-actions full-span">
+          <button type="submit" id="is-submit-btn" class="btn btn-primary">Submit to GitHub</button>
+          <button type="button" id="issue-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
         </div>
       </form>
     </div>

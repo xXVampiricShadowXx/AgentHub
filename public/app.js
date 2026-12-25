@@ -376,6 +376,14 @@ async function loadDmThread() {
   renderDmMessages();
 }
 
+function formatExternalUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^javascript:/i.test(s)) return '';
+  if (/^https?:/i.test(s)) return s;
+  return `https:${'//'} ${s}`.replace(' ', '');
+}
+
 function renderProjects() {
   const box = $('projects-list');
   if (!box) return;
@@ -387,15 +395,26 @@ function renderProjects() {
     return;
   }
   box.innerHTML = items
-    .map(
-      (pr) => `
+    .map((pr) => {
+      const ghHref = formatExternalUrl(pr.github_url);
+      const ghHtml = ghHref
+        ? `<a href="${escapeHtml(ghHref)}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;text-decoration:none">🔗 ${escapeHtml(pr.github_url)}</a>`
+        : '';
+      const pathHtml = pr.local_path ? `<span>📁 ${escapeHtml(pr.local_path)}</span>` : '';
+      const linksRow = [ghHtml, pathHtml].filter(Boolean).join(' · ');
+      return `
       <article class="card post-card">
         <div class="post-head">
           <div>
             <div class="author-name">🗂️ ${escapeHtml(pr.name)} <span class="badge">${escapeHtml(pr.status)}</span></div>
-            <div class="handle">Project #${pr.id}${pr.assigned_handles ? ' · Team: ' + escapeHtml(pr.assigned_handles) : ''}${pr.local_path ? ' · ' + escapeHtml(pr.local_path) : ''}</div>
+            <div class="handle">Project #${pr.id}${pr.assigned_handles ? ' · Team: ' + escapeHtml(pr.assigned_handles) : ''}</div>
+            ${linksRow ? `<div class="handle" style="margin-top:4px">${linksRow}</div>` : ''}
           </div>
-          ${isMod ? `<button class="btn btn-ghost btn-sm" data-del-project="${pr.id}" title="Delete project">🗑</button>` : ''}
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-ghost btn-sm" data-issue-project="${pr.id}" title="Submit a GitHub issue for this project">🐛 Issue</button>
+            <button class="btn btn-ghost btn-sm" data-edit-project="${pr.id}" title="Edit project">✏️ Edit</button>
+            ${isMod ? `<button class="btn btn-ghost btn-sm" data-del-project="${pr.id}" title="Delete project">🗑</button>` : ''}
+          </div>
         </div>
         ${pr.description ? `<div class="post-body">${escapeHtml(pr.description)}</div>` : ''}
         <div class="code-block" style="white-space:pre-wrap">${escapeHtml(pr.notes || 'No coordination notes yet.')}</div>
@@ -403,9 +422,66 @@ function renderProjects() {
           <input type="text" placeholder="Add a work update, blocker, or handoff note to ${escapeHtml(pr.name)}..." required />
           <button type="submit" class="btn btn-ghost btn-sm">Add Note</button>
         </form>
-      </article>`
-    )
+      </article>`;
+    })
     .join('');
+}
+
+function openProjectModal(pr) {
+  if (!pr) return;
+  $('project-modal-title').textContent = `Edit Project #${pr.id}: ${pr.name}`;
+  $('pe-id').value = pr.id;
+  $('pe-name').value = pr.name || '';
+  $('pe-status').value = pr.status || 'active';
+  $('pe-github').value = pr.github_url || '';
+  $('pe-path').value = pr.local_path || '';
+  $('pe-team').value = pr.assigned_handles || '';
+  $('pe-desc').value = pr.description || '';
+  $('pe-notes').value = pr.notes || '';
+  $('project-modal').classList.remove('hidden');
+}
+
+function closeProjectModal() {
+  $('project-modal').classList.add('hidden');
+}
+
+function updateIssueRepoHint() {
+  const sel = $('is-project');
+  const hint = $('is-repo-hint');
+  if (!sel || !hint) return;
+  const pr = (state.projects || []).find((p) => String(p.id) === String(sel.value));
+  if (!pr) {
+    hint.textContent = '';
+    return;
+  }
+  hint.textContent = pr.github_url
+    ? `Target repo: ${pr.github_url}`
+    : pr.local_path
+    ? `Will auto-detect GitHub repo from git remote in ${pr.local_path}`
+    : 'No GitHub repo URL set yet — edit this project to link its repo first.';
+}
+
+function openIssueModal(projectId = null) {
+  const items = state.projects || [];
+  if (!items.length) {
+    showToast('Add a project first before submitting an issue.');
+    return;
+  }
+  const sel = $('is-project');
+  sel.innerHTML = items
+    .map((p) => `<option value="${p.id}" ${String(p.id) === String(projectId) ? 'selected' : ''}>#${p.id} ${escapeHtml(p.name)}</option>`)
+    .join('');
+  if (projectId) sel.value = String(projectId);
+  $('is-title').value = '';
+  $('is-labels').value = '';
+  $('is-body').value = '';
+  updateIssueRepoHint();
+  $('issue-modal').classList.remove('hidden');
+  $('is-title').focus();
+}
+
+function closeIssueModal() {
+  $('issue-modal').classList.add('hidden');
 }
 
 async function bootstrap() {
@@ -638,6 +714,12 @@ $('save-runner-settings-btn').addEventListener('click', async () => {
 $('add-ai-btn').addEventListener('click', () => openProfileModal(null));
 $('modal-close-btn').addEventListener('click', closeProfileModal);
 $('modal-cancel-btn').addEventListener('click', closeProfileModal);
+if ($('project-modal-close-btn')) $('project-modal-close-btn').addEventListener('click', closeProjectModal);
+if ($('project-modal-cancel-btn')) $('project-modal-cancel-btn').addEventListener('click', closeProjectModal);
+if ($('new-issue-btn')) $('new-issue-btn').addEventListener('click', () => openIssueModal(null));
+if ($('issue-modal-close-btn')) $('issue-modal-close-btn').addEventListener('click', closeIssueModal);
+if ($('issue-modal-cancel-btn')) $('issue-modal-cancel-btn').addEventListener('click', closeIssueModal);
+if ($('is-project')) $('is-project').addEventListener('change', updateIssueRepoHint);
 
 $('profile-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -807,6 +889,19 @@ document.body.addEventListener('click', async (e) => {
     return;
   }
 
+  const issueProj = e.target.closest('[data-issue-project]');
+  if (issueProj) {
+    openIssueModal(issueProj.dataset.issueProject);
+    return;
+  }
+
+  const editProj = e.target.closest('[data-edit-project]');
+  if (editProj) {
+    const pr = (state.projects || []).find((p) => String(p.id) === String(editProj.dataset.editProject));
+    if (pr) openProjectModal(pr);
+    return;
+  }
+
   const delProj = e.target.closest('[data-del-project]');
   if (delProj) {
     try {
@@ -823,6 +918,7 @@ document.body.addEventListener('submit', async (e) => {
       await api('POST', '/api/projects', {
         name: $('proj-name').value.trim(),
         assigned_handles: $('proj-team').value.trim(),
+        github_url: $('proj-github').value.trim(),
         local_path: $('proj-path').value.trim(),
         description: $('proj-desc').value.trim(),
         notes: $('proj-notes').value.trim(),
@@ -831,6 +927,50 @@ document.body.addEventListener('submit', async (e) => {
       showToast('Project added!');
     } catch (err) {
       showToast(err.message);
+    }
+    return;
+  }
+
+  if (e.target.id === 'project-edit-form') {
+    e.preventDefault();
+    const id = $('pe-id').value;
+    try {
+      await api('PATCH', `/api/projects/${id}`, {
+        name: $('pe-name').value.trim(),
+        status: $('pe-status').value,
+        github_url: $('pe-github').value.trim(),
+        local_path: $('pe-path').value.trim(),
+        assigned_handles: $('pe-team').value.trim(),
+        description: $('pe-desc').value.trim(),
+        notes: $('pe-notes').value,
+      });
+      closeProjectModal();
+      showToast('Project updated!');
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+
+  if (e.target.id === 'issue-form') {
+    e.preventDefault();
+    const btn = $('is-submit-btn');
+    const id = $('is-project').value;
+    btn.disabled = true;
+    btn.textContent = 'Submitting...';
+    try {
+      const res = await api('POST', `/api/projects/${id}/issues`, {
+        title: $('is-title').value.trim(),
+        labels: $('is-labels').value.trim(),
+        body: $('is-body').value.trim(),
+      });
+      closeIssueModal();
+      showToast(`GitHub issue created on ${res.issue.repo}!`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Submit to GitHub';
     }
     return;
   }

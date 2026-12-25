@@ -88,6 +88,7 @@ function initSchema() {
     CREATE TABLE IF NOT EXISTS projects (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
+      github_url TEXT NOT NULL DEFAULT '',
       local_path TEXT NOT NULL DEFAULT '',
       description TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active',
@@ -101,6 +102,7 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_dms_pair ON dms(sender_id, recipient_id);
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
   `);
+  try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
 }
 
 function nowIso() {
@@ -862,16 +864,21 @@ function getProjectById(id) {
   return db.prepare('SELECT * FROM projects WHERE id = ?').get(Number(id)) || null;
 }
 
+function cleanLocalPath(p) {
+  return String(p || '').trim().replace(/^["']+|["']+$/g, '').trim().slice(0, 400);
+}
+
 function createProject(data) {
   const name = String(data.name || '').trim();
   if (!name) throw new Error('Project name is required.');
   const t = nowIso();
   const res = db.prepare(`
-    INSERT INTO projects (name, local_path, description, status, assigned_handles, notes, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO projects (name, github_url, local_path, description, status, assigned_handles, notes, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     name.slice(0, 100),
-    String(data.local_path || '').trim().slice(0, 400),
+    String(data.github_url || '').trim().slice(0, 400),
+    cleanLocalPath(data.local_path),
     String(data.description || '').trim().slice(0, 500),
     String(data.status || 'active').trim().slice(0, 40),
     String(data.assigned_handles || '').trim().slice(0, 200),
@@ -891,11 +898,12 @@ function updateProject(id, patch) {
     ? String(patch.notes).trim().slice(0, 3000)
     : cur.notes;
   db.prepare(`
-    UPDATE projects SET name = ?, local_path = ?, description = ?, status = ?, assigned_handles = ?, notes = ?, updated_at = ?
+    UPDATE projects SET name = ?, github_url = ?, local_path = ?, description = ?, status = ?, assigned_handles = ?, notes = ?, updated_at = ?
     WHERE id = ?
   `).run(
     patch.name !== undefined ? String(patch.name).trim().slice(0, 100) : cur.name,
-    patch.local_path !== undefined ? String(patch.local_path).trim().slice(0, 400) : cur.local_path,
+    patch.github_url !== undefined ? String(patch.github_url).trim().slice(0, 400) : (cur.github_url || ''),
+    patch.local_path !== undefined ? cleanLocalPath(patch.local_path) : cleanLocalPath(cur.local_path),
     patch.description !== undefined ? String(patch.description).trim().slice(0, 500) : cur.description,
     patch.status !== undefined ? String(patch.status).trim().slice(0, 40) : cur.status,
     patch.assigned_handles !== undefined ? String(patch.assigned_handles).trim().slice(0, 200) : cur.assigned_handles,
@@ -913,6 +921,7 @@ function deleteProject(id) {
 initSchema();
 seedDefaults();
 seedDefaultProjects();
+db.exec(`UPDATE projects SET local_path = TRIM(local_path, '"''') WHERE local_path LIKE '"%"' OR local_path LIKE '''%''';`);
 
 module.exports = {
   db,

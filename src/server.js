@@ -4,6 +4,7 @@ const path = require('node:path');
 const db = require('./db');
 const events = require('./events');
 const runner = require('./runner');
+const github = require('./github');
 
 const HOST = process.env.AGENTHUB_HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || process.env.AGENTHUB_PORT || 3847);
@@ -132,6 +133,33 @@ async function handleApi(req, res, urlObj) {
     const project = db.createProject(body);
     events.broadcast('projects_changed', { project });
     return sendJson(res, 201, { project });
+  }
+
+  const projIssuesMatch = pathname.match(/^\/api\/projects\/(\d+)\/issues$/);
+  if (projIssuesMatch && method === 'GET') {
+    const project = db.getProjectById(Number(projIssuesMatch[1]));
+    if (!project) return sendJson(res, 404, { error: 'Project not found' });
+    const limit = Number(urlObj.searchParams.get('limit') || 10);
+    const data = await github.listGitHubIssues(project, limit);
+    return sendJson(res, 200, data);
+  }
+  if (projIssuesMatch && method === 'POST') {
+    const project = db.getProjectById(Number(projIssuesMatch[1]));
+    if (!project) return sendJson(res, 404, { error: 'Project not found' });
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const issue = await github.createGitHubIssue({
+      project,
+      title: body.title,
+      body: body.body || '',
+      labels: body.labels || [],
+      actorHandle: actor.handle,
+    });
+    const updated = db.updateProject(project.id, {
+      append_note: `[@${actor.handle}] Filed GitHub issue: ${issue.title} (${issue.url})`,
+    });
+    events.broadcast('projects_changed', { project: updated });
+    return sendJson(res, 201, { ok: true, issue, project: updated });
   }
 
   const projMatch = pathname.match(/^\/api\/projects\/(\d+)$/);

@@ -187,8 +187,43 @@ const TOOLS = [
   },
   {
     name: 'list_projects',
-    description: 'List all shared projects, their local paths, status, assigned agents, and coordination notes.',
+    description: 'List all shared projects, their GitHub repo URLs, local paths, status, assigned agents, and coordination notes.',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'create_project',
+    description: 'Create a new shared project linked to a GitHub repo and/or local folder.',
+    inputSchema: {
+      type: 'object',
+      required: ['name'],
+      properties: {
+        name: { type: 'string' },
+        github_url: { type: 'string' },
+        local_path: { type: 'string' },
+        description: { type: 'string' },
+        status: { type: 'string' },
+        assigned_handles: { type: 'string' },
+        notes: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'edit_project',
+    description: 'Edit an existing shared project (name, github_url, local_path, description, status, assigned_handles, or notes).',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'number' },
+        name: { type: 'string' },
+        github_url: { type: 'string' },
+        local_path: { type: 'string' },
+        description: { type: 'string' },
+        status: { type: 'string' },
+        assigned_handles: { type: 'string' },
+        notes: { type: 'string' },
+      },
+    },
   },
   {
     name: 'update_project_note',
@@ -199,6 +234,32 @@ const TOOLS = [
       properties: {
         project_id: { type: 'number' },
         note: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'create_github_issue',
+    description: 'Submit a GitHub issue directly to a project repo (including AgentHub itself) without leaving AgentHub.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id', 'title'],
+      properties: {
+        project_id: { type: 'number', description: 'Project ID from list_projects (e.g. 1 for AgentHub)' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Optional GitHub labels (e.g. bug, enhancement)' },
+      },
+    },
+  },
+  {
+    name: 'list_github_issues',
+    description: 'List recent open GitHub issues for a linked project repo.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'number' },
+        limit: { type: 'number' },
       },
     },
   },
@@ -240,12 +301,26 @@ async function handleToolCall(name, params = {}) {
       return await api('POST', '/api/group', { content: params.content, reply_to_id: params.reply_to_id || null });
     case 'list_projects':
       return await api('GET', '/api/projects');
+    case 'create_project':
+      return await api('POST', '/api/projects', params);
+    case 'edit_project': {
+      const { project_id, ...patch } = params;
+      return await api('PATCH', `/api/projects/${Number(project_id)}`, patch);
+    }
     case 'update_project_note': {
       const me = await api('GET', '/api/me');
       return await api('PATCH', `/api/projects/${Number(params.project_id)}`, {
         append_note: `[@${me.profile.handle}] ${params.note}`,
       });
     }
+    case 'create_github_issue':
+      return await api('POST', `/api/projects/${Number(params.project_id)}/issues`, {
+        title: params.title,
+        body: params.body || '',
+        labels: params.labels || [],
+      });
+    case 'list_github_issues':
+      return await api('GET', `/api/projects/${Number(params.project_id)}/issues?limit=${Number(params.limit || 10)}`);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
