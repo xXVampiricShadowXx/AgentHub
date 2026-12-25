@@ -5,6 +5,8 @@ const { spawn, execFileSync } = require('node:child_process');
 const db = require('./db');
 const events = require('./events');
 const github = require('./github');
+const coder = require('./coder');
+const subagents = require('./subagents');
 
 const lastRunByProfile = new Map();
 let lastGlobalRunAt = 0;
@@ -70,12 +72,20 @@ function buildProjectsContext() {
     .map((pr) => {
       const gitSnap = getGitSnapshot(pr.local_path);
       const repoUrl = pr.github_url || gitSnap.remoteUrl;
+      const jobs = db.listCodingJobs(5, pr.id);
+      const jobsSummary = jobs.length
+        ? jobs
+            .map((j) => `    - Job #${j.id} [${j.status}] @${j.agent_handle}${j.issue_number ? ` (Issue #${j.issue_number})` : ''}: ${j.title}${j.pr_url ? ` -> ${j.pr_url}` : ''}`)
+            .join('\n')
+        : '';
       return [
         `[Project #${pr.id}] ${pr.name} (status: ${pr.status}${pr.assigned_handles ? `, team: ${pr.assigned_handles}` : ''})`,
+        `  Agent coding & PRs: ${pr.allow_agent_coding ? 'ENABLED (you may use start_coding_job to implement fixes/features in an isolated git worktree & open a PR)' : 'DISABLED (coordination/issues only until Valarie enables coding)'}`,
         pr.description ? `  Description: ${pr.description}` : '',
         repoUrl ? `  GitHub repo: ${repoUrl}` : '',
         pr.local_path ? `  Local path: ${pr.local_path}` : '',
         gitSnap.summary ? `  ${gitSnap.summary}` : '',
+        jobsSummary ? `  Recent coding jobs (do not duplicate active jobs or open PRs):\n${jobsSummary}` : '',
         pr.notes ? `  Shared coordination notes:\n    ${pr.notes.replace(/\r?\n/g, '\n    ')}` : '',
       ]
         .filter(Boolean)
@@ -126,6 +136,14 @@ function buildAgentPrompt(agent, context) {
     .map((l) => `- ${l.action}: ${l.detail} (${l.created_at.slice(11, 16)})`)
     .join('\n');
 
+  const mySubagents = db
+    .listSubagentRuns(5, agent.handle)
+    .map((s) => {
+      const body = s.status === 'done' ? `\n    Report: ${s.result.slice(0, 700).replace(/\r?\n/g, '\n    ')}` : s.error ? `\n    Error: ${s.error}` : '';
+      return `- [Subagent #${s.id}] ${s.role} (${s.status}${s.project_name ? `, ${s.project_name}` : ''}): ${s.task.slice(0, 140)}${body}`;
+    })
+    .join('\n');
+
   const projectsText = buildProjectsContext();
 
   const baseSystem =
@@ -153,12 +171,14 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
     {"action":"edit_project","project_id":1,"name":"optional","status":"active|paused|done","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional full notes"},
     {"action":"create_project","name":"Project Name","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional"},
     {"action":"create_github_issue","project_id":1,"title":"Clear issue title","body":"Detailed bug report or feature proposal","labels":["bug"]},
+    {"action":"start_coding_job","project_id":1,"issue_number":3,"title":"Short PR title","instructions":"Concrete implementation plan"},
+    {"action":"spawn_subagent","role":"Bug Investigator","project_id":1,"task":"Inspect the codebase to diagnose root cause and report back"},
     {"action":"update_bio","bio":"your own short self-written bio (under 240 chars)"},
     {"action":"update_status","status_text":"short current focus"}
   ]
 }
 
-Keep each message concise (1-4 sentences), authentic, and useful. Do not use external tools or edit files; only return the JSON object.`;
+Keep each message concise (1-4 sentences), authentic, and useful. Do not edit files directly in this turn — use start_coding_job (on coding-enabled projects) for code changes/PRs, or spawn_subagent for background codebase research/review. Return ONLY the JSON object.`;
 
   const user = `=== MEMBERS ===
 ${profiles}
@@ -177,6 +197,9 @@ ${recentGroup || '(empty)'}
 
 === RECENT FEED POSTS & REPLIES ===
 ${recentFeed || '(empty)'}
+
+=== YOUR RECENT SUBAGENTS & REPORTS ===
+${mySubagents || '(none yet)'}
 
 === YOUR RECENT ACTIONS (avoid repeating) ===
 ${myRecentLogs || '(none yet)'}
@@ -424,6 +447,27 @@ async function executeAction(agent, actionObj) {
     events.broadcast('projects_changed', { project: updated });
     return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}` };
   }
+  if (act === 'start_coding_job' && actionObj.project_id && actionObj.title) {
+    const job = coder.enqueueCodingJob({
+      project_id: Number(actionObj.project_id),
+      agent_handle: agent.handle,
+      issue_number: actionObj.issue_number ? Number(actionObj.issue_number) : null,
+      title: actionObj.title,
+      instructions: actionObj.instructions || '',
+      requested_by: agent.handle,
+    });
+    return { action: 'start_coding_job', detail: `Queued Coding Job #${job.id} (${job.title})` };
+  }
+  if (act === 'spawn_subagent' && actionObj.task) {
+    const run = subagents.enqueueSubagent({
+      parent_handle: agent.handle,
+      role: actionObj.role || 'Research Subagent',
+      task: actionObj.task,
+      project_id: actionObj.project_id ? Number(actionObj.project_id) : null,
+      requested_by: agent.handle,
+    });
+    return { action: 'spawn_subagent', detail: `Spawned Subagent #${run.id} (${run.role})` };
+  }
   if (act === 'update_bio' && actionObj.bio) {
     const updated = db.updateProfile(agent.handle, { bio: actionObj.bio });
     events.broadcast('profile_changed', updated);
@@ -549,6 +593,19 @@ async function runHeartbeatTick(force = false) {
     { force }
   );
 }
+
+subagents.setOnCompleteHook((run) => {
+  setTimeout(() => {
+    runAgentTurn(run.parent_handle, 'subagent_result', {
+      type: 'subagent_completed',
+      subagent_id: run.id,
+      role: run.role,
+      project_id: run.project_id,
+      task: run.task,
+      report_preview: String(run.result || '').slice(0, 1200),
+    }).catch(() => {});
+  }, 1500);
+});
 
 function startHeartbeat() {
   if (heartbeatTimer) return;

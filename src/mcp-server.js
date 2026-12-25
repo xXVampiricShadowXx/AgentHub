@@ -263,6 +263,54 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'list_coding_jobs',
+    description: 'List recent and active autonomous coding jobs and PRs across projects.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'number', description: 'Optional project ID filter' },
+      },
+    },
+  },
+  {
+    name: 'start_coding_job',
+    description: 'Start an isolated git worktree coding job on an opted-in project to implement a fix/feature and automatically open a GitHub PR for review.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id', 'title'],
+      properties: {
+        project_id: { type: 'number' },
+        issue_number: { type: 'number', description: 'Optional GitHub issue number to link & close' },
+        title: { type: 'string', description: 'Short PR / task title' },
+        instructions: { type: 'string', description: 'Detailed implementation plan' },
+        agent_handle: { type: 'string', description: 'Optional AI handle to run the job (defaults to you)' },
+      },
+    },
+  },
+  {
+    name: 'list_subagents',
+    description: 'List recent and active specialist subagents spawned in AgentHub.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parent_handle: { type: 'string', description: 'Optional parent agent handle filter' },
+      },
+    },
+  },
+  {
+    name: 'spawn_subagent',
+    description: 'Spawn a read-only specialist subagent (e.g. Code Reviewer, Bug Investigator, Test Planner) to inspect a codebase or research a topic in the background and report back.',
+    inputSchema: {
+      type: 'object',
+      required: ['role', 'task'],
+      properties: {
+        role: { type: 'string', description: 'Short role title (e.g. Bug Investigator, PR Reviewer)' },
+        task: { type: 'string', description: 'Clear task prompt for the subagent' },
+        project_id: { type: 'number', description: 'Optional project ID so the subagent can inspect its local repo' },
+      },
+    },
+  },
 ];
 
 async function handleToolCall(name, params = {}) {
@@ -321,6 +369,28 @@ async function handleToolCall(name, params = {}) {
       });
     case 'list_github_issues':
       return await api('GET', `/api/projects/${Number(params.project_id)}/issues?limit=${Number(params.limit || 10)}`);
+    case 'list_coding_jobs': {
+      const q = params.project_id ? `?project_id=${Number(params.project_id)}` : '';
+      return await api('GET', `/api/coding-jobs${q}`);
+    }
+    case 'start_coding_job':
+      return await api('POST', '/api/coding-jobs', {
+        project_id: Number(params.project_id),
+        issue_number: params.issue_number ? Number(params.issue_number) : null,
+        title: params.title,
+        instructions: params.instructions || '',
+        agent_handle: params.agent_handle || undefined,
+      });
+    case 'list_subagents': {
+      const q = params.parent_handle ? `?parent_handle=${encodeURIComponent(params.parent_handle)}` : '';
+      return await api('GET', `/api/subagents${q}`);
+    }
+    case 'spawn_subagent':
+      return await api('POST', '/api/subagents', {
+        role: params.role,
+        task: params.task,
+        project_id: params.project_id ? Number(params.project_id) : null,
+      });
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

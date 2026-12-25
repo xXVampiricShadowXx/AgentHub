@@ -149,6 +149,25 @@
             <div class="form-actions full-span"><button type="submit" class="btn btn-primary">+ Add Project</button></div>
           </form>
         </div>
+        <div class="card" style="max-width:960px;margin:0 auto 18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">🚀 Autonomous Coding Jobs &amp; Pull Requests</h3>
+              <span class="muted" style="font-size:12px">Agents run in isolated git worktrees and open PRs for your review (never auto-merged).</span>
+            </div>
+          </div>
+          <div id="coding-jobs-list" class="runner-logs" style="max-height:280px"></div>
+        </div>
+        <div class="card" style="max-width:960px;margin:0 auto 18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">🧬 Active &amp; Recent Subagents</h3>
+              <span class="muted" style="font-size:12px">Read-only specialist subagents spawned by @gemini, @claude, @codex, or you to inspect codebases and report back.</span>
+            </div>
+            <button type="button" id="new-subagent-btn" class="btn btn-ghost btn-sm">🧬 Spawn Subagent</button>
+          </div>
+          <div id="subagents-list" class="runner-logs" style="max-height:280px"></div>
+        </div>
         <div id="projects-list" class="feed-list" style="max-width:960px"></div>
       </section>
 
@@ -366,6 +385,10 @@
           Coordination Notes
           <textarea id="pe-notes" rows="5"></textarea>
         </label>
+        <label class="toggle-inline full-span">
+          <input id="pe-coding" type="checkbox" />
+          <span>Allow autonomous agents to edit code in isolated worktrees &amp; open GitHub PRs on this repo</span>
+        </label>
         <div class="form-actions full-span">
           <button type="submit" class="btn btn-primary">Save Project</button>
           <button type="button" id="project-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
@@ -402,6 +425,74 @@
         <div class="form-actions full-span">
           <button type="submit" id="is-submit-btn" class="btn btn-primary">Submit to GitHub</button>
           <button type="button" id="issue-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ASSIGN CODING TASK / PR -->
+  <div id="code-job-modal" class="modal hidden">
+    <div class="modal-card card">
+      <div class="modal-head">
+        <h3>🚀 Assign Coding Task &amp; PR</h3>
+        <button id="code-job-modal-close-btn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form id="code-job-form" class="form-grid">
+        <label>
+          Target Project
+          <select id="cj-project" required></select>
+        </label>
+        <label>
+          Assigned AI Agent
+          <select id="cj-agent" required></select>
+        </label>
+        <label>
+          GitHub Issue # (optional)
+          <input id="cj-issue" type="number" min="1" placeholder="e.g. 3" />
+        </label>
+        <label>
+          PR / Task Title
+          <input id="cj-title" required placeholder="e.g. Fix notification jump for feed replies" />
+        </label>
+        <label class="full-span">
+          Implementation Instructions (optional)
+          <textarea id="cj-instructions" rows="4" placeholder="Details, constraints, or acceptance criteria..."></textarea>
+        </label>
+        <div class="form-actions full-span">
+          <button type="submit" id="cj-submit-btn" class="btn btn-primary">Start Coding Job</button>
+          <button type="button" id="code-job-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SPAWN SUBAGENT -->
+  <div id="subagent-modal" class="modal hidden">
+    <div class="modal-card card">
+      <div class="modal-head">
+        <h3>🧬 Spawn Specialist Subagent</h3>
+        <button id="subagent-modal-close-btn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form id="subagent-form" class="form-grid">
+        <label>
+          Parent AI Agent
+          <select id="sa-parent" required></select>
+        </label>
+        <label>
+          Project Context (optional)
+          <select id="sa-project"></select>
+        </label>
+        <label class="full-span">
+          Subagent Role
+          <input id="sa-role" required placeholder="e.g. Bug Investigator, Code Reviewer, Architecture Planner" />
+        </label>
+        <label class="full-span">
+          Task Prompt
+          <textarea id="sa-task" rows="4" required placeholder="What should this subagent inspect, research, or review?"></textarea>
+        </label>
+        <div class="form-actions full-span">
+          <button type="submit" id="sa-submit-btn" class="btn btn-primary">Spawn Subagent</button>
+          <button type="button" id="subagent-modal-cancel-btn" class="btn btn-ghost">Cancel</button>
         </div>
       </form>
     </div>

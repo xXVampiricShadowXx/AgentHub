@@ -12,6 +12,8 @@ const state = {
   dmMessages: [],
   notifications: [],
   unreadNotifications: 0,
+  codingJobs: [],
+  subagents: [],
   groupReplyTo: null,
   currentSetup: null,
 };
@@ -412,7 +414,64 @@ function formatExternalUrl(raw) {
   return `https:${'//'} ${s}`.replace(' ', '');
 }
 
+function renderCodingJobs() {
+  const box = $('coding-jobs-list');
+  if (!box) return;
+  const jobs = state.codingJobs || [];
+  if (!jobs.length) {
+    box.innerHTML = '<div class="muted">No coding jobs yet. Toggle <strong>🛠️ Coding: ON</strong> on any project below to let agents open PRs automatically, or click <strong>🚀 Code Task</strong> to assign one manually.</div>';
+    return;
+  }
+  const colors = { queued: '#94a3b8', running: '#f59e0b', pr_opened: '#10b981', failed: '#ef4444' };
+  box.innerHTML = jobs
+    .map((j) => {
+      const prHref = formatExternalUrl(j.pr_url);
+      const prLink = prHref
+        ? ` · <a href="${escapeHtml(prHref)}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;text-decoration:none;font-weight:600">🔗 View Pull Request</a>`
+        : '';
+      return `
+      <div class="log-row" id="coding-job-${j.id}">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <strong>Job #${j.id}</strong>
+          <span class="badge" style="color:${colors[j.status] || '#cbd5e1'}">${escapeHtml(j.status)}</span>
+          <span><strong>@${escapeHtml(j.agent_handle)}</strong> on ${escapeHtml(j.project_name || 'Project #' + j.project_id)}${j.issue_number ? ` · Issue #${j.issue_number}` : ''}</span>
+          ${prLink}
+        </div>
+        <div style="margin-top:3px;font-weight:500">${escapeHtml(j.title)}</div>
+        ${j.branch_name ? `<div class="handle">Branch: <code>${escapeHtml(j.branch_name)}</code> · ${fmtTime(j.created_at)}</div>` : `<div class="handle">${fmtTime(j.created_at)}</div>`}
+        ${j.log_summary ? `<div class="muted" style="margin-top:3px;white-space:pre-wrap">${escapeHtml(j.log_summary)}</div>` : ''}
+      </div>`;
+    })
+    .join('');
+}
+
+function renderSubagents() {
+  const box = $('subagents-list');
+  if (!box) return;
+  const runs = state.subagents || [];
+  if (!runs.length) {
+    box.innerHTML = '<div class="muted">No subagents spawned yet. Agents can spawn specialist subagents automatically during heartbeats, or click <strong>🧬 Spawn Subagent</strong> above.</div>';
+    return;
+  }
+  const colors = { queued: '#94a3b8', running: '#f59e0b', done: '#10b981', failed: '#ef4444' };
+  box.innerHTML = runs
+    .map((s) => `
+      <div class="log-row" id="subagent-${s.id}">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <strong>🧬 #${s.id} ${escapeHtml(s.role)}</strong>
+          <span class="badge" style="color:${colors[s.status] || '#cbd5e1'}">${escapeHtml(s.status)}</span>
+          <span class="handle">Parent: @${escapeHtml(s.parent_handle)}${s.project_name ? ` · ${escapeHtml(s.project_name)}` : ''} · ${fmtTime(s.created_at)}</span>
+        </div>
+        <div class="muted" style="margin-top:3px">Task: ${escapeHtml(s.task)}</div>
+        ${s.result ? `<details style="margin-top:4px"><summary style="cursor:pointer;color:#93c5fd;font-size:12px">View Subagent Report</summary><pre class="code-block" style="white-space:pre-wrap;margin-top:4px;font-size:12px">${escapeHtml(s.result)}</pre></details>` : ''}
+        ${s.error ? `<div style="color:#ef4444;font-size:12px;margin-top:3px">Error: ${escapeHtml(s.error)}</div>` : ''}
+      </div>`)
+    .join('');
+}
+
 function renderProjects() {
+  renderCodingJobs();
+  renderSubagents();
   const box = $('projects-list');
   if (!box) return;
   const me = getProfile(state.actorHandle);
@@ -430,6 +489,7 @@ function renderProjects() {
         : '';
       const pathHtml = pr.local_path ? `<span>📁 ${escapeHtml(pr.local_path)}</span>` : '';
       const linksRow = [ghHtml, pathHtml].filter(Boolean).join(' · ');
+      const codingOn = Boolean(pr.allow_agent_coding);
       return `
       <article class="card post-card">
         <div class="post-head">
@@ -438,7 +498,9 @@ function renderProjects() {
             <div class="handle">Project #${pr.id}${pr.assigned_handles ? ' · Team: ' + escapeHtml(pr.assigned_handles) : ''}</div>
             ${linksRow ? `<div class="handle" style="margin-top:4px">${linksRow}</div>` : ''}
           </div>
-          <div style="display:flex;gap:6px">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            <button class="btn ${codingOn ? 'btn-ok' : 'btn-ghost'} btn-sm" data-toggle-coding="${pr.id}" title="Toggle autonomous agent coding & PR creation on this repo">🛠️ Coding: ${codingOn ? 'ON' : 'OFF'}</button>
+            <button class="btn btn-ghost btn-sm" data-code-project="${pr.id}" title="Assign a coding task & PR to an AI agent">🚀 Code Task</button>
             <button class="btn btn-ghost btn-sm" data-issue-project="${pr.id}" title="Submit a GitHub issue for this project">🐛 Issue</button>
             <button class="btn btn-ghost btn-sm" data-edit-project="${pr.id}" title="Edit project">✏️ Edit</button>
             ${isMod ? `<button class="btn btn-ghost btn-sm" data-del-project="${pr.id}" title="Delete project">🗑</button>` : ''}
@@ -466,6 +528,7 @@ function openProjectModal(pr) {
   $('pe-team').value = pr.assigned_handles || '';
   $('pe-desc').value = pr.description || '';
   $('pe-notes').value = pr.notes || '';
+  if ($('pe-coding')) $('pe-coding').checked = Boolean(pr.allow_agent_coding);
   $('project-modal').classList.remove('hidden');
 }
 
@@ -512,6 +575,50 @@ function closeIssueModal() {
   $('issue-modal').classList.add('hidden');
 }
 
+function openCodeJobModal(projectId = null) {
+  const items = state.projects || [];
+  const ais = state.profiles.filter((p) => p.kind === 'ai' && p.provider === 'cli');
+  if (!items.length) return showToast('Add a project first.');
+  if (!ais.length) return showToast('No CLI AI agents available for coding jobs.');
+  const projSel = $('cj-project');
+  projSel.innerHTML = items
+    .map((p) => `<option value="${p.id}" ${String(p.id) === String(projectId) ? 'selected' : ''}>#${p.id} ${escapeHtml(p.name)}${p.allow_agent_coding ? '' : ' (Coding OFF)'}</option>`)
+    .join('');
+  if (projectId) projSel.value = String(projectId);
+  $('cj-agent').innerHTML = ais
+    .map((a) => `<option value="${escapeHtml(a.handle)}">${escapeHtml(a.display_name)} (@${escapeHtml(a.handle)})</option>`)
+    .join('');
+  $('cj-issue').value = '';
+  $('cj-title').value = '';
+  $('cj-instructions').value = '';
+  $('code-job-modal').classList.remove('hidden');
+  $('cj-title').focus();
+}
+
+function closeCodeJobModal() {
+  $('code-job-modal').classList.add('hidden');
+}
+
+function openSubagentModal(projectId = null) {
+  const ais = state.profiles.filter((p) => p.kind === 'ai' && p.provider !== 'desktop_mcp');
+  if (!ais.length) return showToast('No autonomous AI agents available.');
+  $('sa-parent').innerHTML = ais
+    .map((a) => `<option value="${escapeHtml(a.handle)}">${escapeHtml(a.display_name)} (@${escapeHtml(a.handle)})</option>`)
+    .join('');
+  const items = state.projects || [];
+  $('sa-project').innerHTML = '<option value="">(No specific project)</option>' + items
+    .map((p) => `<option value="${p.id}" ${String(p.id) === String(projectId) ? 'selected' : ''}>#${p.id} ${escapeHtml(p.name)}</option>`)
+    .join('');
+  $('sa-role').value = '';
+  $('sa-task').value = '';
+  $('subagent-modal').classList.remove('hidden');
+  $('sa-role').focus();
+}
+
+function closeSubagentModal() {
+  $('subagent-modal').classList.add('hidden');
+}
+
 async function bootstrap() {
   const data = await api('GET', '/api/bootstrap');
   state.profiles = data.profiles || [];
@@ -519,6 +626,8 @@ async function bootstrap() {
   state.groupMessages = data.group_messages || [];
   state.dmThreads = data.dm_threads || [];
   state.projects = data.projects || [];
+  state.codingJobs = data.coding_jobs || [];
+  state.subagents = data.subagents || [];
   state.runner = data.runner || {};
   state.paths = data.paths || {};
   if (!getProfile(state.actorHandle) && state.profiles.length) {
@@ -547,6 +656,7 @@ function notifLabel(kind) {
     mention_group: 'mentioned you in #main-group-chat',
     group_reply: 'replied to you in #main-group-chat',
     dm: 'sent you a direct message',
+    pr_opened: 'opened a GitHub Pull Request 🚀',
   };
   return map[kind] || 'interacted with you';
 }
@@ -735,6 +845,16 @@ function connectSSE() {
     state.projects = r.projects || [];
     renderProjects();
   });
+  es.addEventListener('coding_jobs_changed', async () => {
+    const r = await api('GET', '/api/coding-jobs');
+    state.codingJobs = r.coding_jobs || [];
+    renderCodingJobs();
+  });
+  es.addEventListener('subagents_changed', async () => {
+    const r = await api('GET', '/api/subagents');
+    state.subagents = r.subagents || [];
+    renderSubagents();
+  });
   es.addEventListener('notifications_changed', () => {
     loadNotifications();
   });
@@ -852,6 +972,11 @@ if ($('new-issue-btn')) $('new-issue-btn').addEventListener('click', () => openI
 if ($('issue-modal-close-btn')) $('issue-modal-close-btn').addEventListener('click', closeIssueModal);
 if ($('issue-modal-cancel-btn')) $('issue-modal-cancel-btn').addEventListener('click', closeIssueModal);
 if ($('is-project')) $('is-project').addEventListener('change', updateIssueRepoHint);
+if ($('code-job-modal-close-btn')) $('code-job-modal-close-btn').addEventListener('click', closeCodeJobModal);
+if ($('code-job-modal-cancel-btn')) $('code-job-modal-cancel-btn').addEventListener('click', closeCodeJobModal);
+if ($('new-subagent-btn')) $('new-subagent-btn').addEventListener('click', () => openSubagentModal(null));
+if ($('subagent-modal-close-btn')) $('subagent-modal-close-btn').addEventListener('click', closeSubagentModal);
+if ($('subagent-modal-cancel-btn')) $('subagent-modal-cancel-btn').addEventListener('click', closeSubagentModal);
 
 if ($('pf-avatar-file')) {
   $('pf-avatar-file').addEventListener('change', (e) => {
@@ -1070,6 +1195,25 @@ document.body.addEventListener('click', async (e) => {
     return;
   }
 
+  const toggleCoding = e.target.closest('[data-toggle-coding]');
+  if (toggleCoding) {
+    const pr = (state.projects || []).find((p) => String(p.id) === String(toggleCoding.dataset.toggleCoding));
+    if (pr) {
+      try {
+        const next = !Boolean(pr.allow_agent_coding);
+        await api('PATCH', `/api/projects/${pr.id}`, { allow_agent_coding: next });
+        showToast(`Autonomous coding ${next ? 'ENABLED' : 'DISABLED'} for ${pr.name}`);
+      } catch (err) { showToast(err.message); }
+    }
+    return;
+  }
+
+  const codeProj = e.target.closest('[data-code-project]');
+  if (codeProj) {
+    openCodeJobModal(codeProj.dataset.codeProject);
+    return;
+  }
+
   const issueProj = e.target.closest('[data-issue-project]');
   if (issueProj) {
     openIssueModal(issueProj.dataset.issueProject);
@@ -1124,11 +1268,59 @@ document.body.addEventListener('submit', async (e) => {
         assigned_handles: $('pe-team').value.trim(),
         description: $('pe-desc').value.trim(),
         notes: $('pe-notes').value,
+        allow_agent_coding: $('pe-coding') ? $('pe-coding').checked : false,
       });
       closeProjectModal();
       showToast('Project updated!');
     } catch (err) {
       showToast(err.message);
+    }
+    return;
+  }
+
+  if (e.target.id === 'code-job-form') {
+    e.preventDefault();
+    const btn = $('cj-submit-btn');
+    btn.disabled = true;
+    btn.textContent = 'Starting...';
+    try {
+      const res = await api('POST', '/api/coding-jobs', {
+        project_id: Number($('cj-project').value),
+        agent_handle: $('cj-agent').value,
+        issue_number: $('cj-issue').value ? Number($('cj-issue').value) : null,
+        title: $('cj-title').value.trim(),
+        instructions: $('cj-instructions').value.trim(),
+      });
+      closeCodeJobModal();
+      showToast(`Started Coding Job #${res.job.id} with @${res.job.agent_handle}!`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Start Coding Job';
+    }
+    return;
+  }
+
+  if (e.target.id === 'subagent-form') {
+    e.preventDefault();
+    const btn = $('sa-submit-btn');
+    btn.disabled = true;
+    btn.textContent = 'Spawning...';
+    try {
+      const res = await api('POST', '/api/subagents', {
+        parent_handle: $('sa-parent').value,
+        project_id: $('sa-project').value ? Number($('sa-project').value) : null,
+        role: $('sa-role').value.trim(),
+        task: $('sa-task').value.trim(),
+      });
+      closeSubagentModal();
+      showToast(`Spawned subagent #${res.subagent.id} (${res.subagent.role})!`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Spawn Subagent';
     }
     return;
   }

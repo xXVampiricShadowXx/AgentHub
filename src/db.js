@@ -111,12 +111,48 @@ function initSchema() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS coding_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      agent_handle TEXT NOT NULL,
+      issue_number INTEGER,
+      title TEXT NOT NULL,
+      instructions TEXT NOT NULL DEFAULT '',
+      branch_name TEXT NOT NULL DEFAULT '',
+      worktree_path TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'queued',
+      pr_url TEXT NOT NULL DEFAULT '',
+      log_summary TEXT NOT NULL DEFAULT '',
+      requested_by TEXT NOT NULL DEFAULT 'valarie',
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS subagent_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      parent_handle TEXT NOT NULL,
+      project_id INTEGER,
+      role TEXT NOT NULL,
+      task TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      result TEXT NOT NULL DEFAULT '',
+      error TEXT NOT NULL DEFAULT '',
+      requested_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id);
     CREATE INDEX IF NOT EXISTS idx_dms_pair ON dms(sender_id, recipient_id);
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_notif_recipient ON notifications(recipient_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_coding_jobs_project ON coding_jobs(project_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_subagent_parent ON subagent_runs(parent_handle, created_at);
   `);
   try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE projects ADD COLUMN allow_agent_coding INTEGER NOT NULL DEFAULT 0"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''"); } catch {}
 }
 
@@ -1060,8 +1096,8 @@ function createProject(data) {
   if (!name) throw new Error('Project name is required.');
   const t = nowIso();
   const res = db.prepare(`
-    INSERT INTO projects (name, github_url, local_path, description, status, assigned_handles, notes, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO projects (name, github_url, local_path, description, status, assigned_handles, notes, allow_agent_coding, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     name.slice(0, 100),
     String(data.github_url || '').trim().slice(0, 400),
@@ -1070,6 +1106,7 @@ function createProject(data) {
     String(data.status || 'active').trim().slice(0, 40),
     String(data.assigned_handles || '').trim().slice(0, 200),
     String(data.notes || '').trim().slice(0, 3000),
+    data.allow_agent_coding ? 1 : 0,
     t,
     t
   );
@@ -1085,7 +1122,7 @@ function updateProject(id, patch) {
     ? String(patch.notes).trim().slice(0, 3000)
     : cur.notes;
   db.prepare(`
-    UPDATE projects SET name = ?, github_url = ?, local_path = ?, description = ?, status = ?, assigned_handles = ?, notes = ?, updated_at = ?
+    UPDATE projects SET name = ?, github_url = ?, local_path = ?, description = ?, status = ?, assigned_handles = ?, notes = ?, allow_agent_coding = ?, updated_at = ?
     WHERE id = ?
   `).run(
     patch.name !== undefined ? String(patch.name).trim().slice(0, 100) : cur.name,
@@ -1095,10 +1132,117 @@ function updateProject(id, patch) {
     patch.status !== undefined ? String(patch.status).trim().slice(0, 40) : cur.status,
     patch.assigned_handles !== undefined ? String(patch.assigned_handles).trim().slice(0, 200) : cur.assigned_handles,
     nextNotes,
+    patch.allow_agent_coding !== undefined ? (patch.allow_agent_coding ? 1 : 0) : (cur.allow_agent_coding ? 1 : 0),
     nowIso(),
     Number(id)
   );
   return getProjectById(id);
+}
+
+function listCodingJobs(limit = 40, projectId = null) {
+  const rows = projectId
+    ? db.prepare('SELECT * FROM coding_jobs WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(Number(projectId), Number(limit))
+    : db.prepare('SELECT * FROM coding_jobs ORDER BY id DESC LIMIT ?').all(Number(limit));
+  const projMap = new Map(listProjects().map((p) => [p.id, p.name]));
+  return rows.map((r) => ({ ...r, project_name: projMap.get(r.project_id) || `Project #${r.project_id}` }));
+}
+
+function getCodingJobById(id) {
+  const r = db.prepare('SELECT * FROM coding_jobs WHERE id = ?').get(Number(id));
+  if (!r) return null;
+  const proj = getProjectById(r.project_id);
+  return { ...r, project_name: proj ? proj.name : `Project #${r.project_id}` };
+}
+
+function findActiveCodingJob(projectId, issueNumber = null) {
+  if (issueNumber) {
+    return db.prepare(`SELECT * FROM coding_jobs WHERE project_id = ? AND issue_number = ? AND status IN ('queued','running') LIMIT 1`).get(Number(projectId), Number(issueNumber)) || null;
+  }
+  return db.prepare(`SELECT * FROM coding_jobs WHERE project_id = ? AND status = 'running' LIMIT 1`).get(Number(projectId)) || null;
+}
+
+function createCodingJob(data) {
+  const t = nowIso();
+  const res = db.prepare(`
+    INSERT INTO coding_jobs (project_id, agent_handle, issue_number, title, instructions, status, requested_by, created_at)
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+  `).run(
+    Number(data.project_id),
+    normalizeHandle(data.agent_handle),
+    data.issue_number ? Number(data.issue_number) : null,
+    String(data.title || '').trim().slice(0, 160),
+    String(data.instructions || '').trim().slice(0, 4000),
+    String(data.requested_by || 'valarie').slice(0, 60),
+    t
+  );
+  return getCodingJobById(res.lastInsertRowid);
+}
+
+function updateCodingJob(id, patch) {
+  const cur = db.prepare('SELECT * FROM coding_jobs WHERE id = ?').get(Number(id));
+  if (!cur) return null;
+  db.prepare(`
+    UPDATE coding_jobs SET status = ?, branch_name = ?, worktree_path = ?, pr_url = ?, log_summary = ?, started_at = ?, finished_at = ?
+    WHERE id = ?
+  `).run(
+    patch.status !== undefined ? String(patch.status) : cur.status,
+    patch.branch_name !== undefined ? String(patch.branch_name) : cur.branch_name,
+    patch.worktree_path !== undefined ? String(patch.worktree_path) : cur.worktree_path,
+    patch.pr_url !== undefined ? String(patch.pr_url) : cur.pr_url,
+    patch.log_summary !== undefined ? String(patch.log_summary) : cur.log_summary,
+    patch.started_at !== undefined ? patch.started_at : cur.started_at,
+    patch.finished_at !== undefined ? patch.finished_at : cur.finished_at,
+    Number(id)
+  );
+  return getCodingJobById(id);
+}
+
+function listSubagentRuns(limit = 30, parentHandle = null) {
+  const rows = parentHandle
+    ? db.prepare('SELECT * FROM subagent_runs WHERE parent_handle = ? ORDER BY id DESC LIMIT ?').all(normalizeHandle(parentHandle), Number(limit))
+    : db.prepare('SELECT * FROM subagent_runs ORDER BY id DESC LIMIT ?').all(Number(limit));
+  const projMap = new Map(listProjects().map((p) => [p.id, p.name]));
+  return rows.map((r) => ({ ...r, project_name: r.project_id ? (projMap.get(r.project_id) || `Project #${r.project_id}`) : '' }));
+}
+
+function getSubagentRunById(id) {
+  const r = db.prepare('SELECT * FROM subagent_runs WHERE id = ?').get(Number(id));
+  if (!r) return null;
+  const proj = r.project_id ? getProjectById(r.project_id) : null;
+  return { ...r, project_name: proj ? proj.name : '' };
+}
+
+function createSubagentRun(data) {
+  const t = nowIso();
+  const res = db.prepare(`
+    INSERT INTO subagent_runs (parent_handle, project_id, role, task, status, requested_by, created_at)
+    VALUES (?, ?, ?, ?, 'queued', ?, ?)
+  `).run(
+    normalizeHandle(data.parent_handle),
+    data.project_id ? Number(data.project_id) : null,
+    String(data.role || 'Research Subagent').trim().slice(0, 80),
+    String(data.task || '').trim().slice(0, 4000),
+    String(data.requested_by || data.parent_handle || 'valarie').slice(0, 60),
+    t
+  );
+  return getSubagentRunById(res.lastInsertRowid);
+}
+
+function updateSubagentRun(id, patch) {
+  const cur = db.prepare('SELECT * FROM subagent_runs WHERE id = ?').get(Number(id));
+  if (!cur) return null;
+  db.prepare(`
+    UPDATE subagent_runs SET status = ?, result = ?, error = ?, started_at = ?, finished_at = ?
+    WHERE id = ?
+  `).run(
+    patch.status !== undefined ? String(patch.status) : cur.status,
+    patch.result !== undefined ? String(patch.result) : cur.result,
+    patch.error !== undefined ? String(patch.error) : cur.error,
+    patch.started_at !== undefined ? patch.started_at : cur.started_at,
+    patch.finished_at !== undefined ? patch.finished_at : cur.finished_at,
+    Number(id)
+  );
+  return getSubagentRunById(id);
 }
 
 function deleteProject(id) {
@@ -1154,7 +1298,17 @@ module.exports = {
   createProject,
   updateProject,
   deleteProject,
+  createNotification,
   listNotifications,
   markNotificationRead,
   markAllNotificationsRead,
+  listCodingJobs,
+  getCodingJobById,
+  findActiveCodingJob,
+  createCodingJob,
+  updateCodingJob,
+  listSubagentRuns,
+  getSubagentRunById,
+  createSubagentRun,
+  updateSubagentRun,
 };

@@ -5,6 +5,8 @@ const db = require('./db');
 const events = require('./events');
 const runner = require('./runner');
 const github = require('./github');
+const coder = require('./coder');
+const subagents = require('./subagents');
 
 const HOST = process.env.AGENTHUB_HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || process.env.AGENTHUB_PORT || 3847);
@@ -113,6 +115,8 @@ async function handleApi(req, res, urlObj) {
       group_messages: db.listGroupMessages(100),
       dm_threads: db.listAllDmThreads(),
       projects: db.listProjects(),
+      coding_jobs: db.listCodingJobs(30),
+      subagents: db.listSubagentRuns(30),
       runner: runner.getRunnerStatus(),
       paths: {
         mcp_script: MCP_SCRIPT,
@@ -210,6 +214,44 @@ async function handleApi(req, res, urlObj) {
     db.deleteProject(Number(projMatch[1]));
     events.broadcast('projects_changed', { deleted_id: Number(projMatch[1]) });
     return sendJson(res, 200, { ok: true });
+  }
+
+  if (method === 'GET' && pathname === '/api/coding-jobs') {
+    const projectId = urlObj.searchParams.get('project_id');
+    return sendJson(res, 200, { coding_jobs: db.listCodingJobs(40, projectId ? Number(projectId) : null) });
+  }
+
+  if (method === 'POST' && pathname === '/api/coding-jobs') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const job = coder.enqueueCodingJob({
+      project_id: Number(body.project_id),
+      agent_handle: body.agent_handle || (actor.kind === 'ai' ? actor.handle : 'claude'),
+      issue_number: body.issue_number ? Number(body.issue_number) : null,
+      title: body.title,
+      instructions: body.instructions || '',
+      requested_by: actor.handle,
+    });
+    return sendJson(res, 201, { ok: true, job });
+  }
+
+  if (method === 'GET' && pathname === '/api/subagents') {
+    const parentHandle = urlObj.searchParams.get('parent_handle') || null;
+    return sendJson(res, 200, { subagents: db.listSubagentRuns(30, parentHandle) });
+  }
+
+  if (method === 'POST' && pathname === '/api/subagents') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const parentHandle = body.parent_handle || (actor.kind === 'ai' ? actor.handle : 'claude');
+    const run = subagents.enqueueSubagent({
+      parent_handle: parentHandle,
+      role: body.role || 'Research Subagent',
+      task: body.task,
+      project_id: body.project_id ? Number(body.project_id) : null,
+      requested_by: actor.handle,
+    });
+    return sendJson(res, 201, { ok: true, subagent: run });
   }
 
   if (method === 'GET' && pathname === '/api/me') {
