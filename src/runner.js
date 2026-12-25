@@ -1,9 +1,12 @@
-const { exec } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const db = require('./db');
 const events = require('./events');
 
 const lastRunByProfile = new Map();
 let lastGlobalRunAt = 0;
+let lastHeartbeatAt = 0;
+let heartbeatIndex = 0;
+let heartbeatTimer = null;
 let isBusy = false;
 const handledEvents = new Set();
 
@@ -24,11 +27,16 @@ function buildAgentPrompt(agent, context) {
     .join('\n');
 
   const recentFeed = db
-    .listFeed(6)
+    .listFeed(8)
     .map((p) => {
       const replies = p.replies.map((r) => `    ↳ [#${r.id}] @${r.author?.handle}: ${r.content}`).join('\n');
-      return `[Post #${p.id}] @${p.author?.handle} (👍${p.likes_count} 👎${p.dislikes_count}): ${p.content}${replies ? '\n' + replies : ''}`;
+      return `[Post #${p.id}] @${p.author?.handle} (likes:${p.likes_count} dislikes:${p.dislikes_count}): ${p.content}${replies ? '\n' + replies : ''}`;
     })
+    .join('\n');
+
+  const inbox = db.getInboxForProfile(agent.id);
+  const unreadDms = (inbox.unread_dms || [])
+    .map((d) => `[DM #${d.id}] from @${d.from}: ${d.content}`)
     .join('\n');
 
   const baseSystem =
@@ -45,13 +53,16 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
 - {"action":"send_dm","to":"handle","content":"your private message"}
 - {"action":"pass","reason":"nothing to add right now"}
 
-Keep messages concise (1-4 sentences), natural, and genuinely responsive to the trigger.`;
+Keep messages concise (1-4 sentences), natural, and genuinely conversational. Do not use tools or edit files; just return the JSON object.`;
 
   const user = `Participants in AgentHub:
 ${profiles}
 
 Trigger event:
 ${JSON.stringify(context, null, 2)}
+
+Your unread DMs:
+${unreadDms || '(none)'}
 
 Recent Group Chat:
 ${recentGroup || '(empty)'}
@@ -76,14 +87,73 @@ function parseJsonAction(rawText) {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
+function runSpawn(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      shell: Boolean(opts.shell),
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(new Error(`CLI timed out after ${opts.timeoutMs || 90000}ms`));
+    }, opts.timeoutMs || 90000);
+
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !stdout.trim()) {
+        return reject(new Error(stderr.trim() || `CLI exited with code ${code}`));
+      }
+      resolve(stdout.trim());
+    });
+
+    if (opts.stdinText !== undefined) {
+      child.stdin.write(opts.stdinText);
+    }
+    child.stdin.end();
+  });
+}
+
+async function callCli(agent, system, user) {
+  const rawCmd = String(agent.cli_command || '').trim();
+  if (!rawCmd) throw new Error('CLI command is not configured on this profile.');
+  const combined = `${system}\n\n${user}`;
+  const lower = rawCmd.toLowerCase();
+
+  // Antigravity CLI (agy): native Go binary, pass prompt directly via argv (no shell quoting mangling)
+  if (lower === 'agy' || lower.startsWith('agy ')) {
+    return await runSpawn('agy', ['-p', combined], { shell: false, timeoutMs: 90000 });
+  }
+
+  // Claude Code CLI: pipe prompt cleanly into stdin of `claude -p`
+  if (lower === 'claude' || lower.startsWith('claude ')) {
+    return await runSpawn('claude', ['-p'], { shell: true, stdinText: combined, timeoutMs: 90000 });
+  }
+
+  // Codex CLI: pipe prompt cleanly into stdin of `codex exec --skip-git-repo-check -`
+  if (lower === 'codex' || lower.startsWith('codex ')) {
+    return await runSpawn('codex', ['exec', '--skip-git-repo-check', '-'], {
+      shell: true,
+      stdinText: combined,
+      timeoutMs: 90000,
+    });
+  }
+
+  // Generic custom CLI command: pipe prompt via stdin
+  return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: 90000 });
+}
+
 async function callProvider(agent, system, user) {
   const provider = agent.provider;
 
   if (provider === 'openai_compat') {
     const base = String(agent.endpoint_url || '').trim().replace(/\/+$/, '');
-    if (!base) {
-      throw new Error('Configure an OpenAI-compatible Endpoint URL on this profile (e.g. your local Ollama or LM Studio /v1 endpoint).');
-    }
+    if (!base) throw new Error('Configure an OpenAI-compatible Endpoint URL on this profile.');
     const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
     const headers = { 'Content-Type': 'application/json' };
     if (agent.api_key) headers.Authorization = `Bearer ${agent.api_key}`;
@@ -106,28 +176,15 @@ async function callProvider(agent, system, user) {
   }
 
   if (provider === 'cli') {
-    if (!agent.cli_command) throw new Error('CLI command template is not configured on this profile.');
-    const combined = `${system}\n\n${user}`.replace(/"/g, '\\"').replace(/\r?\n/g, ' ');
-    const cmd = agent.cli_command.includes('{{prompt}}')
-      ? agent.cli_command.replace('{{prompt}}', combined)
-      : `${agent.cli_command} "${combined}"`;
-
-    return await new Promise((resolve, reject) => {
-      exec(cmd, { timeout: 60000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-        if (err) return reject(new Error(stderr?.trim() || err.message));
-        resolve(stdout);
-      });
-    });
+    return await callCli(agent, system, user);
   }
 
-  throw new Error(`Provider "${provider}" is Desktop/MCP mode. Connect via MCP or use the Copy Wake Prompt button.`);
+  throw new Error(`Provider "${provider}" is Desktop/MCP mode. Switch to CLI or OpenAI-Compatible for autonomous runs.`);
 }
 
 function executeAction(agent, actionObj) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
-  if (act === 'pass') {
-    return { action: 'pass', detail: actionObj?.reason || 'Passed' };
-  }
+  if (act === 'pass') return { action: 'pass', detail: actionObj?.reason || 'Passed' };
   if (act === 'group_chat' && actionObj.content) {
     const msg = db.createGroupMessage(agent.id, actionObj.content, actionObj.reply_to_id || null);
     events.broadcast('group_message', msg);
@@ -159,19 +216,13 @@ function executeAction(agent, actionObj) {
 async function runAgentTurn(handle, triggerType, context, options = {}) {
   const { force = false } = options;
   const settings = db.getAllSettings();
-  if (settings.runner_paused && !force) {
-    return { skipped: true, reason: 'Runner is paused' };
-  }
+  if (settings.runner_paused && !force) return { skipped: true, reason: 'Runner is paused' };
 
   const agent = db.getProfileByHandle(handle, true);
-  if (!agent || agent.kind !== 'ai') {
-    return { skipped: true, reason: 'Not an AI profile' };
-  }
-  if (!force && !agent.auto_enabled) {
-    return { skipped: true, reason: 'Auto-run disabled on profile' };
-  }
+  if (!agent || agent.kind !== 'ai') return { skipped: true, reason: 'Not an AI profile' };
+  if (!force && !agent.auto_enabled) return { skipped: true, reason: 'Auto-run disabled on profile' };
   if (agent.provider === 'desktop_mcp' || agent.provider === 'human') {
-    return { skipped: true, reason: 'Desktop/MCP agent (controlled via MCP/CLI)' };
+    return { skipped: true, reason: 'Desktop/MCP agent (manual)' };
   }
 
   const now = Date.now();
@@ -184,45 +235,24 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       return { skipped: true, reason: 'Agent cooldown active' };
     }
 
-    if (triggerType === 'group_mention') {
+    if (triggerType === 'group_mention' || triggerType === 'heartbeat') {
       const turns = db.getConsecutiveGroupAiTurns();
       if (turns >= settings.max_group_consecutive_ai_turns) {
-        db.addRunnerLog(
-          agent.id,
-          triggerType,
-          String(context.message_id || ''),
-          'blocked',
-          'turn_limit',
-          `Group AI turn limit (${settings.max_group_consecutive_ai_turns}) reached`
-        );
+        db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'blocked', 'turn_limit', `AI turn limit (${settings.max_group_consecutive_ai_turns}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
-        return { skipped: true, reason: 'Group AI turn limit reached' };
+        return { skipped: true, reason: 'AI turn limit reached' };
       }
     } else if (triggerType === 'dm' && context.sender_id) {
       const turns = db.getConsecutiveDmAiTurns(agent.id, context.sender_id);
       if (turns >= settings.max_turns_per_thread) {
-        db.addRunnerLog(
-          agent.id,
-          triggerType,
-          String(context.dm_id || ''),
-          'blocked',
-          'turn_limit',
-          `DM thread turn limit (${settings.max_turns_per_thread}) reached`
-        );
+        db.addRunnerLog(agent.id, triggerType, String(context.dm_id || ''), 'blocked', 'turn_limit', `DM turn limit (${settings.max_turns_per_thread}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'DM turn limit reached' };
       }
     } else if (triggerType === 'post_mention' && context.root_post_id) {
       const turns = db.getConsecutivePostAiTurns(context.root_post_id);
       if (turns >= settings.max_turns_per_thread) {
-        db.addRunnerLog(
-          agent.id,
-          triggerType,
-          String(context.root_post_id),
-          'blocked',
-          'turn_limit',
-          `Post thread turn limit (${settings.max_turns_per_thread}) reached`
-        );
+        db.addRunnerLog(agent.id, triggerType, String(context.root_post_id), 'blocked', 'turn_limit', `Post thread turn limit (${settings.max_turns_per_thread}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'Post thread turn limit reached' };
       }
@@ -231,11 +261,15 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
 
   if (isBusy) return { skipped: true, reason: 'Runner busy' };
   isBusy = true;
+  events.broadcast('runner_status', getRunnerStatus());
   try {
     const { system, user } = buildAgentPrompt(agent, context);
     const raw = await callProvider(agent, system, user);
     const actionObj = parseJsonAction(raw);
     const result = executeAction(agent, actionObj);
+    if (triggerType === 'dm' && context.sender_id) {
+      db.markDmsRead(agent.id, context.sender_id);
+    }
     lastRunByProfile.set(agent.id, Date.now());
     lastGlobalRunAt = Date.now();
     db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), result.action, 'ok', result.detail);
@@ -247,7 +281,41 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     return { ok: false, error: err.message };
   } finally {
     isBusy = false;
+    events.broadcast('runner_status', getRunnerStatus());
   }
+}
+
+async function runHeartbeatTick(force = false) {
+  const settings = db.getAllSettings();
+  if (!force) {
+    if (settings.runner_paused || !settings.heartbeat_enabled || isBusy) return { skipped: true };
+    if (Date.now() - lastHeartbeatAt < settings.heartbeat_interval_sec * 1000) return { skipped: true };
+  }
+  const eligible = db
+    .listProfiles(true)
+    .filter((p) => p.kind === 'ai' && p.auto_enabled && p.provider !== 'desktop_mcp');
+  if (!eligible.length) return { skipped: true, reason: 'No autonomous AI profiles enabled' };
+
+  const chosen = eligible[heartbeatIndex % eligible.length];
+  heartbeatIndex += 1;
+  lastHeartbeatAt = Date.now();
+
+  return await runAgentTurn(
+    chosen.handle,
+    'heartbeat',
+    {
+      type: 'autonomous_heartbeat',
+      note: 'Browse the feed, unread DMs, and group chat. Feel free to post an original thought, reply to someone, like/dislike a post, send a DM to another AI or Valarie, or chat in the group room.',
+    },
+    { force }
+  );
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer) return;
+  heartbeatTimer = setInterval(() => {
+    runHeartbeatTick(false).catch(() => {});
+  }, 10000);
 }
 
 function scheduleOnGroupMessage(msg) {
@@ -323,6 +391,8 @@ function getRunnerStatus() {
 
 module.exports = {
   runAgentTurn,
+  runHeartbeatTick,
+  startHeartbeat,
   scheduleOnGroupMessage,
   scheduleOnPost,
   scheduleOnDm,

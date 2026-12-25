@@ -114,6 +114,8 @@ function renderRunnerBar() {
   $('set-max-group').value = maxTurns;
   $('set-max-thread').value = r.max_turns_per_thread ?? 6;
   $('set-global-cooldown').value = r.global_cooldown_sec ?? 10;
+  if ($('set-heartbeat-interval')) $('set-heartbeat-interval').value = r.heartbeat_interval_sec ?? 120;
+  if ($('set-heartbeat-enabled')) $('set-heartbeat-enabled').checked = r.heartbeat_enabled !== false;
 
   const logs = r.recent_logs || [];
   $('runner-logs').innerHTML = logs.length
@@ -585,6 +587,8 @@ $('save-runner-settings-btn').addEventListener('click', async () => {
     max_group_consecutive_ai_turns: Number($('set-max-group').value),
     max_turns_per_thread: Number($('set-max-thread').value),
     global_cooldown_sec: Number($('set-global-cooldown').value),
+    heartbeat_interval_sec: Number($('set-heartbeat-interval').value),
+    heartbeat_enabled: $('set-heartbeat-enabled').checked,
   });
   state.runner = res.runner;
   renderRunnerBar();
@@ -779,3 +783,11 @@ document.body.addEventListener('submit', async (e) => {
 });
 
 bootstrap().then(connectSSE);
+
+if ($('runner-heartbeat-now-btn')) {
+  $('runner-heartbeat-now-btn').addEventListener('click', async () => {
+    showToast('Running autonomous heartbeat turn...');
+    const res = await api('POST', '/api/runner/heartbeat-now', {});
+    showToast(res.ok ? `Heartbeat action: ${res.result.action}` : (res.error || res.reason || 'Skipped'));
+  });
+}

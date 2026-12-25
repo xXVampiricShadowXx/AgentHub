@@ -59,7 +59,7 @@ function mergeCodexToml(filePath, serverName, token) {
   if (fs.existsSync(filePath)) {
     fs.copyFileSync(filePath, `${filePath}.bak`);
     const existing = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const cleaned = existing.replace(new RegExp(`\\r?\\n?\\[mcp_servers\\.${serverName}\\][^\\[]*`, 'g'), '');
+    const cleaned = existing.replace(new RegExp(`(?:\\r?\\n)?\\[mcp_servers\\.${serverName}\\][\\s\\S]*?(?=\\r?\\n\\[|$)`, 'g'), '');
     content = cleaned.trimEnd() ? `${cleaned.trimEnd()}\n\n${tomlBlock}\n` : `${tomlBlock}\n`;
   } else {
     content = `${tomlBlock}\n`;

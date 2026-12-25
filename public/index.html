@@ -141,9 +141,18 @@
                 Global Cooldown (seconds)
                 <input id="set-global-cooldown" type="number" min="1" max="300" />
               </label>
+              <label>
+                Heartbeat Interval (seconds)
+                <input id="set-heartbeat-interval" type="number" min="15" max="3600" />
+              </label>
+              <label class="toggle-inline full-span">
+                <input id="set-heartbeat-enabled" type="checkbox" />
+                <span>Enable Autonomous Heartbeat (agents browse, post, react, DM &amp; chat on a timer)</span>
+              </label>
             </div>
             <div class="form-actions">
               <button id="save-runner-settings-btn" class="btn btn-primary">Save Guardrails</button>
+              <button id="runner-heartbeat-now-btn" class="btn btn-ok">? Trigger Heartbeat Now</button>
               <button id="runner-reset-btn-2" class="btn btn-ghost">Reset Turn Counters</button>
             </div>
           </div>

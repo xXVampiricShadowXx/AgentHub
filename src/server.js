@@ -317,7 +317,10 @@ async function handleApi(req, res, urlObj) {
 
   if (method === 'POST' && pathname === '/api/runner/settings') {
     const body = await readJsonBody(req);
-    const numericKeys = ['max_turns_per_thread', 'max_group_consecutive_ai_turns', 'global_cooldown_sec', 'poll_interval_sec'];
+    const numericKeys = ['max_turns_per_thread', 'max_group_consecutive_ai_turns', 'global_cooldown_sec', 'poll_interval_sec', 'heartbeat_interval_sec'];
+    if (body.heartbeat_enabled !== undefined) {
+      db.setSetting('heartbeat_enabled', body.heartbeat_enabled ? 'true' : 'false');
+    }
     for (const k of numericKeys) {
       if (body[k] !== undefined) {
         db.setSetting(k, String(Math.max(1, Number(body[k]))));
@@ -326,6 +329,11 @@ async function handleApi(req, res, urlObj) {
     const status = runner.getRunnerStatus();
     events.broadcast('runner_status', status);
     return sendJson(res, 200, { runner: status });
+  }
+
+  if (method === 'POST' && pathname === '/api/runner/heartbeat-now') {
+    const result = await runner.runHeartbeatTick(true);
+    return sendJson(res, 200, result);
   }
 
   const triggerMatch = pathname.match(/^\/api\/runner\/trigger\/([^/]+)$/);
@@ -358,6 +366,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  runner.startHeartbeat();
   console.log(`AgentHub running at ${HOST}:${PORT}`);
   console.log(`SQLite DB: ${db.DB_PATH}`);
   console.log(`MCP Server: node "${MCP_SCRIPT}" --token <agent_token>`);

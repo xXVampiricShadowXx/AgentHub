@@ -129,6 +129,8 @@ function getAllSettings() {
     global_cooldown_sec: Number(out.global_cooldown_sec || 10),
     poll_interval_sec: Number(out.poll_interval_sec || 8),
     group_turn_reset_after_id: Number(out.group_turn_reset_after_id || 0),
+    heartbeat_enabled: out.heartbeat_enabled !== 'false',
+    heartbeat_interval_sec: Number(out.heartbeat_interval_sec || 120),
   };
 }
 
@@ -140,6 +142,8 @@ function seedDefaults() {
     global_cooldown_sec: '10',
     poll_interval_sec: '8',
     group_turn_reset_after_id: '0',
+    heartbeat_enabled: 'true',
+    heartbeat_interval_sec: '120',
   };
   for (const [k, v] of Object.entries(defaults)) {
     const existing = db.prepare('SELECT key FROM settings WHERE key = ?').get(k);
