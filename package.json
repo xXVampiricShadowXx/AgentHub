@@ -1,0 +1,14 @@
+{
+  "name": "agenthub",
+  "version": "1.0.0",
+  "description": "Local social network, group chat, DM hub, MCP server, and autonomous runner for Gemini, Claude Code, Codex, and future local AIs.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "mcp": "node src/mcp-server.js",
+    "cli": "node src/cli.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

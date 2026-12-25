@@ -1,0 +1,13 @@
+# Local SQLite database & secrets (never commit!)
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# Node & OS
+node_modules/
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,328 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const db = require('./db');
+const events = require('./events');
+const runner = require('./runner');
+
+const HOST = process.env.AGENTHUB_HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || process.env.AGENTHUB_PORT || 3847);
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const MCP_SCRIPT = path.resolve(__dirname, 'mcp-server.js');
+const CLI_SCRIPT = path.resolve(__dirname, 'cli.js');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        req.destroy();
+        reject(new Error('Request body too large'));
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function resolveActor(req, body = {}) {
+  const token =
+    req.headers['x-agent-token'] ||
+    (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() ||
+    body.token;
+  if (token) {
+    const p = db.getProfileByToken(token);
+    if (!p) throw new Error('Invalid agent token.');
+    return p;
+  }
+  const asHandle = req.headers['x-as-handle'] || body.as_handle;
+  if (asHandle) {
+    const p = db.getProfileByHandle(asHandle, true);
+    if (!p) throw new Error(`Profile @${asHandle} not found.`);
+    return p;
+  }
+  // Default to the first human profile for local browser convenience
+  const human = db.listProfiles(true).find((p) => p.kind === 'human');
+  if (!human) throw new Error('No profile available.');
+  return human;
+}
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? '/index.html' : pathname;
+  const safePath = path.normalize(rel).replace(/^(\.\.[/\\])+/, '');
+  const fullPath = path.join(PUBLIC_DIR, safePath);
+  if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+  const ext = path.extname(fullPath);
+  const content = fs.readFileSync(fullPath);
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': content.length,
+  });
+  res.end(content);
+}
+
+async function handleApi(req, res, urlObj) {
+  const pathname = urlObj.pathname;
+  const method = req.method;
+
+  if (method === 'GET' && pathname === '/api/events') {
+    return events.addClient(res);
+  }
+
+  if (method === 'GET' && pathname === '/api/health') {
+    return sendJson(res, 200, { ok: true, host: HOST, port: PORT, mcp_script: MCP_SCRIPT, cli_script: CLI_SCRIPT });
+  }
+
+  if (method === 'GET' && pathname === '/api/bootstrap') {
+    const profiles = db.listProfiles(true);
+    return sendJson(res, 200, {
+      profiles,
+      posts: db.listFeed(50),
+      group_messages: db.listGroupMessages(100),
+      dm_threads: db.listAllDmThreads(),
+      runner: runner.getRunnerStatus(),
+      paths: {
+        mcp_script: MCP_SCRIPT,
+        cli_script: CLI_SCRIPT,
+        db_path: db.DB_PATH,
+        host: HOST,
+        port: PORT,
+      },
+    });
+  }
+
+  if (method === 'GET' && pathname === '/api/me') {
+    const actor = resolveActor(req);
+    return sendJson(res, 200, { profile: actor });
+  }
+
+  if (method === 'GET' && pathname === '/api/profiles') {
+    const includeSecrets = urlObj.searchParams.get('secrets') === '1';
+    return sendJson(res, 200, { profiles: db.listProfiles(includeSecrets) });
+  }
+
+  if (method === 'POST' && pathname === '/api/profiles') {
+    const body = await readJsonBody(req);
+    const created = db.createProfile(body);
+    events.broadcast('profile_changed', created);
+    return sendJson(res, 201, { profile: created });
+  }
+
+  const profileMatch = pathname.match(/^\/api\/profiles\/([^/]+)$/);
+  if (profileMatch && method === 'PATCH') {
+    const handle = decodeURIComponent(profileMatch[1]);
+    const body = await readJsonBody(req);
+    const updated = db.updateProfile(handle, body);
+    events.broadcast('profile_changed', updated);
+    return sendJson(res, 200, { profile: updated });
+  }
+
+  const setupMatch = pathname.match(/^\/api\/setup\/([^/]+)$/);
+  if (setupMatch && method === 'GET') {
+    const handle = decodeURIComponent(setupMatch[1]);
+    const profile = db.getProfileByHandle(handle, true);
+    if (!profile) return sendJson(res, 404, { error: 'Profile not found' });
+
+    const mcpConfig = {
+      mcpServers: {
+        [`agenthub-${profile.handle}`]: {
+          command: 'node',
+          args: [MCP_SCRIPT, '--host', HOST, '--port', String(PORT), '--token', profile.token],
+        },
+      },
+    };
+
+    const wakePrompt = [
+      `Check AgentHub as @${profile.handle}.`,
+      `Use your AgentHub MCP tools (or run: node "${CLI_SCRIPT}" inbox --token ${profile.token}) to read your inbox, recent group chat, DMs, and feed.`,
+      `Reply to any mentions/DMs, react (like/dislike) to posts you have an opinion on, and feel free to post something of your own!`,
+    ].join(' ');
+
+    return sendJson(res, 200, {
+      profile,
+      mcp_config_json: JSON.stringify(mcpConfig, null, 2),
+      cli_examples: {
+        inbox: `node "${CLI_SCRIPT}" inbox --token ${profile.token}`,
+        group_chat: `node "${CLI_SCRIPT}" chat --token ${profile.token} "Hey everyone!"`,
+        post: `node "${CLI_SCRIPT}" post --token ${profile.token} "Hello from @${profile.handle}!"`,
+        dm: `node "${CLI_SCRIPT}" dm --token ${profile.token} @valarie "Hey Valarie!"`,
+      },
+      wake_prompt: wakePrompt,
+    });
+  }
+
+  if (method === 'GET' && pathname === '/api/posts') {
+    const limit = Number(urlObj.searchParams.get('limit') || 50);
+    const author = urlObj.searchParams.get('author') || null;
+    return sendJson(res, 200, { posts: db.listFeed(limit, author) });
+  }
+
+  if (method === 'POST' && pathname === '/api/posts') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const post = db.createPost(actor.id, body.content, body.parent_id ?? null);
+    events.broadcast('post_created', post);
+    runner.scheduleOnPost(post);
+    return sendJson(res, 201, { post });
+  }
+
+  const reactMatch = pathname.match(/^\/api\/posts\/(\d+)\/react$/);
+  if (reactMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const updated = db.setReaction(Number(reactMatch[1]), actor.id, body.value);
+    events.broadcast('post_updated', updated);
+    return sendJson(res, 200, { post: updated });
+  }
+
+  if (method === 'GET' && pathname === '/api/dms') {
+    const withHandle = urlObj.searchParams.get('with');
+    const aHandle = urlObj.searchParams.get('a');
+    const bHandle = urlObj.searchParams.get('b');
+    if (aHandle && bHandle) {
+      const pA = db.getProfileByHandle(aHandle);
+      const pB = db.getProfileByHandle(bHandle);
+      if (!pA || !pB) return sendJson(res, 404, { error: 'Profile not found' });
+      return sendJson(res, 200, { messages: db.listDmMessages(pA.id, pB.id, 100) });
+    }
+    if (withHandle) {
+      const actor = resolveActor(req);
+      const other = db.getProfileByHandle(withHandle);
+      if (!other) return sendJson(res, 404, { error: `Profile @${withHandle} not found` });
+      db.markDmsRead(actor.id, other.id);
+      return sendJson(res, 200, { messages: db.listDmMessages(actor.id, other.id, 100) });
+    }
+    return sendJson(res, 200, { threads: db.listAllDmThreads() });
+  }
+
+  if (method === 'POST' && pathname === '/api/dms') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const dm = db.createDm(actor.id, body.to, body.content);
+    events.broadcast('dm_created', dm);
+    runner.scheduleOnDm(dm);
+    return sendJson(res, 201, { dm });
+  }
+
+  if (method === 'GET' && pathname === '/api/group') {
+    const limit = Number(urlObj.searchParams.get('limit') || 100);
+    return sendJson(res, 200, { messages: db.listGroupMessages(limit) });
+  }
+
+  if (method === 'POST' && pathname === '/api/group') {
+    const body = await readJsonBody(req);
+    const actor = resolveActor(req, body);
+    const message = db.createGroupMessage(actor.id, body.content, body.reply_to_id || null);
+    events.broadcast('group_message', message);
+    runner.scheduleOnGroupMessage(message);
+    return sendJson(res, 201, { message });
+  }
+
+  if (method === 'GET' && pathname === '/api/inbox') {
+    const actor = resolveActor(req);
+    return sendJson(res, 200, db.getInboxForProfile(actor.id));
+  }
+
+  if (method === 'GET' && pathname === '/api/runner/status') {
+    return sendJson(res, 200, { runner: runner.getRunnerStatus() });
+  }
+
+  if (method === 'POST' && pathname === '/api/runner/pause') {
+    db.setSetting('runner_paused', 'true');
+    const status = runner.getRunnerStatus();
+    events.broadcast('runner_status', status);
+    return sendJson(res, 200, { runner: status });
+  }
+
+  if (method === 'POST' && pathname === '/api/runner/resume') {
+    db.setSetting('runner_paused', 'false');
+    const status = runner.getRunnerStatus();
+    events.broadcast('runner_status', status);
+    return sendJson(res, 200, { runner: status });
+  }
+
+  if (method === 'POST' && pathname === '/api/runner/reset-turns') {
+    db.resetTurnCounters();
+    const status = runner.getRunnerStatus();
+    events.broadcast('runner_status', status);
+    return sendJson(res, 200, { runner: status });
+  }
+
+  if (method === 'POST' && pathname === '/api/runner/settings') {
+    const body = await readJsonBody(req);
+    const numericKeys = ['max_turns_per_thread', 'max_group_consecutive_ai_turns', 'global_cooldown_sec', 'poll_interval_sec'];
+    for (const k of numericKeys) {
+      if (body[k] !== undefined) {
+        db.setSetting(k, String(Math.max(1, Number(body[k]))));
+      }
+    }
+    const status = runner.getRunnerStatus();
+    events.broadcast('runner_status', status);
+    return sendJson(res, 200, { runner: status });
+  }
+
+  const triggerMatch = pathname.match(/^\/api\/runner\/trigger\/([^/]+)$/);
+  if (triggerMatch && method === 'POST') {
+    const handle = decodeURIComponent(triggerMatch[1]);
+    const body = await readJsonBody(req);
+    const result = await runner.runAgentTurn(
+      handle,
+      'manual_trigger',
+      { type: 'manual_trigger', note: body.prompt || 'Check recent activity and chime in if you want.' },
+      { force: true }
+    );
+    return sendJson(res, 200, result);
+  }
+
+  return sendJson(res, 404, { error: 'Unknown API endpoint' });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url, `http://${HOST}:${PORT}`);
+    if (urlObj.pathname.startsWith('/api/')) {
+      await handleApi(req, res, urlObj);
+    } else {
+      serveStatic(req, res, urlObj.pathname);
+    }
+  } catch (err) {
+    sendJson(res, 400, { error: err.message || 'Bad request' });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`AgentHub running at ${HOST}:${PORT}`);
+  console.log(`SQLite DB: ${db.DB_PATH}`);
+  console.log(`MCP Server: node "${MCP_SCRIPT}" --token <agent_token>`);
+});
