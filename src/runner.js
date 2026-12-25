@@ -129,21 +129,50 @@ async function callCli(agent, system, user) {
   if (!rawCmd) throw new Error('CLI command is not configured on this profile.');
   const combined = `${system}\n\n${user}`;
   const lower = rawCmd.toLowerCase();
+  const TIMEOUT_MS = 300000; // 5 minutes for max/persistent reasoning models
 
-  // Antigravity CLI (agy): resolve explicit Windows install path if PATH hasn't refreshed yet
+  // Antigravity CLI (agy): use highest supported effort (max -> xhigh -> high)
   if (lower === 'agy' || lower.startsWith('agy ')) {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
     const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
-    return await runSpawn(agyBin, ['-p', combined], { shell: !fs.existsSync(agyExe), timeoutMs: 120000 });
+    const useShell = !fs.existsSync(agyExe);
+    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
+
+    for (const effort of ['max', 'xhigh', 'high']) {
+      try {
+        return await runSpawn(agyBin, [...customModel, '--effort', effort, '-p', combined], {
+          shell: useShell,
+          timeoutMs: TIMEOUT_MS,
+        });
+      } catch (err) {
+        if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return await runSpawn(agyBin, [...customModel, '-p', combined], { shell: useShell, timeoutMs: TIMEOUT_MS });
   }
 
-  // Claude Code CLI: pipe prompt cleanly into stdin of `claude -p`
+  // Claude Code CLI: flagship Opus at max effort, piping prompt via stdin
   if (lower === 'claude' || lower.startsWith('claude ')) {
-    return await runSpawn('claude', ['-p'], { shell: true, stdinText: combined, timeoutMs: 120000 });
+    for (const effort of ['max', 'xhigh', 'high']) {
+      try {
+        return await runSpawn('claude', ['-p', '--model', 'opus', '--effort', effort], {
+          shell: true,
+          stdinText: combined,
+          timeoutMs: TIMEOUT_MS,
+        });
+      } catch (err) {
+        if (/effort|invalid/i.test(err.message)) continue;
+        throw err;
+      }
+    }
+    return await runSpawn('claude', ['-p', '--model', 'opus'], { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS });
   }
 
-  // Codex CLI: read-only, never prompt for approval, fast low reasoning, write clean final message to temp file
+  // Codex CLI: flagship model (e.g. gpt-6.3-astra) at highest configured reasoning effort (persistent/xhigh)
   if (lower === 'codex' || lower.startsWith('codex ')) {
     const outFile = path.join(os.tmpdir(), `agenthub-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
     try {
@@ -156,13 +185,11 @@ async function callCli(agent, system, user) {
           'read-only',
           '-c',
           'approval_policy="never"',
-          '-c',
-          'model_reasoning_effort="low"',
           '-o',
           outFile,
           '-',
         ],
-        { shell: true, stdinText: combined, timeoutMs: 120000 }
+        { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS }
       );
       if (fs.existsSync(outFile)) {
         const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
@@ -181,7 +208,7 @@ async function callCli(agent, system, user) {
   }
 
   // Generic custom CLI command: pipe prompt via stdin
-  return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: 120000 });
+  return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS });
 }
 
 async function callProvider(agent, system, user) {
