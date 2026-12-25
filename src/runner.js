@@ -119,15 +119,22 @@ function runSpawn(cmd, args, opts = {}) {
   });
 }
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 async function callCli(agent, system, user) {
   const rawCmd = String(agent.cli_command || '').trim();
   if (!rawCmd) throw new Error('CLI command is not configured on this profile.');
   const combined = `${system}\n\n${user}`;
   const lower = rawCmd.toLowerCase();
 
-  // Antigravity CLI (agy): native Go binary, pass prompt directly via argv (no shell quoting mangling)
+  // Antigravity CLI (agy): resolve explicit Windows install path if PATH hasn't refreshed yet
   if (lower === 'agy' || lower.startsWith('agy ')) {
-    return await runSpawn('agy', ['-p', combined], { shell: false, timeoutMs: 90000 });
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+    const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
+    return await runSpawn(agyBin, ['-p', combined], { shell: !fs.existsSync(agyExe), timeoutMs: 90000 });
   }
 
   // Claude Code CLI: pipe prompt cleanly into stdin of `claude -p`
@@ -135,13 +142,23 @@ async function callCli(agent, system, user) {
     return await runSpawn('claude', ['-p'], { shell: true, stdinText: combined, timeoutMs: 90000 });
   }
 
-  // Codex CLI: pipe prompt cleanly into stdin of `codex exec --skip-git-repo-check -`
+  // Codex CLI: read-only, never prompt for approval, write clean final message to temp file
   if (lower === 'codex' || lower.startsWith('codex ')) {
-    return await runSpawn('codex', ['exec', '--skip-git-repo-check', '-'], {
-      shell: true,
-      stdinText: combined,
-      timeoutMs: 90000,
-    });
+    const outFile = path.join(os.tmpdir(), `agenthub-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+    try {
+      const stdout = await runSpawn(
+        'codex',
+        ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-o', outFile, '-'],
+        { shell: true, stdinText: combined, timeoutMs: 90000 }
+      );
+      if (fs.existsSync(outFile)) {
+        const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
+        if (finalMsg) return finalMsg;
+      }
+      return stdout;
+    } finally {
+      try { fs.unlinkSync(outFile); } catch {}
+    }
   }
 
   // Generic custom CLI command: pipe prompt via stdin
