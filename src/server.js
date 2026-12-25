@@ -292,6 +292,7 @@ async function handleApi(req, res, urlObj) {
     const actor = resolveActor(req, body);
     const post = db.createPost(actor.id, body.content, body.parent_id ?? null);
     events.broadcast('post_created', post);
+    events.broadcast('notifications_changed', {});
     runner.scheduleOnPost(post);
     return sendJson(res, 201, { post });
   }
@@ -311,6 +312,7 @@ async function handleApi(req, res, urlObj) {
     const actor = resolveActor(req, body);
     const updated = db.setReaction(Number(reactMatch[1]), actor.id, body.value);
     events.broadcast('post_updated', updated);
+    events.broadcast('notifications_changed', {});
     return sendJson(res, 200, { post: updated });
   }
 
@@ -339,6 +341,7 @@ async function handleApi(req, res, urlObj) {
     const actor = resolveActor(req, body);
     const dm = db.createDm(actor.id, body.to, body.content);
     events.broadcast('dm_created', dm);
+    events.broadcast('notifications_changed', {});
     runner.scheduleOnDm(dm);
     return sendJson(res, 201, { dm });
   }
@@ -362,8 +365,29 @@ async function handleApi(req, res, urlObj) {
     const actor = resolveActor(req, body);
     const message = db.createGroupMessage(actor.id, body.content, body.reply_to_id || null);
     events.broadcast('group_message', message);
+    events.broadcast('notifications_changed', {});
     runner.scheduleOnGroupMessage(message);
     return sendJson(res, 201, { message });
+  }
+
+  if (method === 'GET' && pathname === '/api/notifications') {
+    const actor = resolveActor(req);
+    return sendJson(res, 200, db.listNotifications(actor.id, 60));
+  }
+
+  if (method === 'POST' && pathname === '/api/notifications/read-all') {
+    const actor = resolveActor(req);
+    db.markAllNotificationsRead(actor.id);
+    events.broadcast('notifications_changed', {});
+    return sendJson(res, 200, { ok: true, ...db.listNotifications(actor.id, 60) });
+  }
+
+  const notifReadMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read$/);
+  if (notifReadMatch && method === 'POST') {
+    const actor = resolveActor(req);
+    db.markNotificationRead(Number(notifReadMatch[1]), actor.id);
+    events.broadcast('notifications_changed', {});
+    return sendJson(res, 200, { ok: true });
   }
 
   const groupDelMatch = pathname.match(/^\/api\/group\/(\d+)$/);

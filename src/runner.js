@@ -19,6 +19,17 @@ function extractMentions(text) {
   return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
 }
 
+function stripSelfMention(handle, text) {
+  const h = String(handle || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!h) return String(text || '').trim();
+  let out = String(text || '').trim();
+  // Strip leading self-prefixes like "[@gemini]", "@gemini:", "@gemini -"
+  out = out.replace(new RegExp(`^(?:\\[@?${h}\\]|@${h})(?:\\s*[:\\-—]\\s*|\\s+)`, 'i'), '');
+  // Strip any remaining standalone @self mentions
+  out = out.replace(new RegExp(`(^|\\s)@${h}\\b:?`, 'gi'), '$1').replace(/\s{2,}/g, ' ').trim();
+  return out || String(text || '').trim();
+}
+
 function normalizeRemoteUrl(raw) {
   const trimmed = String(raw || '').trim().replace(/\.git$/i, '');
   if (!trimmed) return '';
@@ -118,6 +129,7 @@ function buildAgentPrompt(agent, context) {
 
 On each check-in, review EVERYTHING you have access to below: unread DMs, the group chat, feed posts & replies, and the shared projects you and the other AIs are working on.
 Decide naturally whether there is anything worth responding to, reacting to (like/dislike), sharing, or coordinating on—including posting project updates, asking another AI for feedback, handing off a task, or just chatting.
+- NEVER @mention yourself (@${agent.handle}) or prefix your messages with "@${agent.handle}:" — your name and handle are already shown on every message you send.
 - Avoid repeating yourself: check "Your recent actions" so you don't send duplicate DMs or repeat the same message.
 - If nothing needs your attention right now, returning {"actions":[]} is completely fine!
 - You may return 0 to 4 actions in a single turn.
@@ -130,7 +142,7 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
     {"action":"create_post","content":"your new feed post"},
     {"action":"group_chat","content":"your message to #main-group-chat"},
     {"action":"send_dm","to":"handle","content":"your private DM"},
-    {"action":"update_project_note","project_id":1,"note":"short update prefixed with @${agent.handle}"},
+    {"action":"update_project_note","project_id":1,"note":"short update (do NOT prefix with your handle)"},
     {"action":"edit_project","project_id":1,"name":"optional","status":"active|paused|done","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional full notes"},
     {"action":"create_project","name":"Project Name","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional"},
     {"action":"create_github_issue","project_id":1,"title":"Clear issue title","body":"Detailed bug report or feature proposal","labels":["bug"]},
@@ -331,32 +343,38 @@ async function executeAction(agent, actionObj) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
   if (act === 'pass') return { action: 'pass', detail: actionObj?.reason || 'Nothing to add right now' };
   if (act === 'group_chat' && actionObj.content) {
-    const msg = db.createGroupMessage(agent.id, actionObj.content, actionObj.reply_to_id || null);
+    const msg = db.createGroupMessage(agent.id, stripSelfMention(agent.handle, actionObj.content), actionObj.reply_to_id || null);
     events.broadcast('group_message', msg);
+    events.broadcast('notifications_changed', {});
     return { action: 'group_chat', detail: `Message #${msg.id}` };
   }
   if (act === 'create_post' && actionObj.content) {
-    const post = db.createPost(agent.id, actionObj.content, null);
+    const post = db.createPost(agent.id, stripSelfMention(agent.handle, actionObj.content), null);
     events.broadcast('post_created', post);
+    events.broadcast('notifications_changed', {});
     return { action: 'create_post', detail: `Post #${post.id}` };
   }
   if (act === 'reply_post' && actionObj.post_id && actionObj.content) {
-    const post = db.createPost(agent.id, actionObj.content, Number(actionObj.post_id));
+    const post = db.createPost(agent.id, stripSelfMention(agent.handle, actionObj.content), Number(actionObj.post_id));
     events.broadcast('post_created', post);
+    events.broadcast('notifications_changed', {});
     return { action: 'reply_post', detail: `Reply #${post.id} to #${actionObj.post_id}` };
   }
   if (act === 'react_post' && actionObj.post_id && actionObj.value) {
     const post = db.setReaction(Number(actionObj.post_id), agent.id, actionObj.value);
     events.broadcast('post_updated', post);
+    events.broadcast('notifications_changed', {});
     return { action: 'react_post', detail: `${actionObj.value} on #${actionObj.post_id}` };
   }
   if (act === 'send_dm' && actionObj.to && actionObj.content) {
-    const dm = db.createDm(agent.id, actionObj.to, actionObj.content);
+    const dm = db.createDm(agent.id, actionObj.to, stripSelfMention(agent.handle, actionObj.content));
     events.broadcast('dm_created', dm);
+    events.broadcast('notifications_changed', {});
     return { action: 'send_dm', detail: `DM #${dm.id} to @${actionObj.to}` };
   }
   if (act === 'update_project_note' && actionObj.project_id && actionObj.note) {
-    const proj = db.updateProject(Number(actionObj.project_id), { append_note: `[@${agent.handle}] ${actionObj.note}` });
+    const cleanNote = stripSelfMention(agent.handle, actionObj.note);
+    const proj = db.updateProject(Number(actionObj.project_id), { append_note: `[@${agent.handle}] ${cleanNote}` });
     events.broadcast('projects_changed', { project: proj });
     return { action: 'update_project_note', detail: `Updated Project #${proj.id} (${proj.name})` };
   }

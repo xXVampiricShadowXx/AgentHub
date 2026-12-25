@@ -10,6 +10,8 @@ const state = {
   activeDmTarget: null, // handle or { a, b } in observer mode
   dmObserverMode: false,
   dmMessages: [],
+  notifications: [],
+  unreadNotifications: 0,
   groupReplyTo: null,
   currentSetup: null,
 };
@@ -155,7 +157,7 @@ function renderFeed() {
           const rLike = me && rep.likes.some((r) => r.profile_id === me.id);
           const rDislike = me && rep.dislikes.some((r) => r.profile_id === me.id);
           return `
-            <div class="reply-item">
+            <div class="reply-item" id="reply-${rep.id}">
               <div class="post-head">
                 <div class="author-meta">
                   ${renderAvatar(rep.author, true)}
@@ -176,7 +178,7 @@ function renderFeed() {
         .join('');
 
       return `
-        <article class="card post-card">
+        <article class="card post-card" id="post-${post.id}">
           <div class="post-head">
             <div class="author-meta">
               ${renderAvatar(post.author)}
@@ -213,7 +215,7 @@ function renderGroupChat() {
     .map((m) => {
       const mine = m.author?.handle === state.actorHandle;
       return `
-        <div class="msg-row ${mine ? 'mine' : ''}">
+        <div class="msg-row ${mine ? 'mine' : ''}" id="group-msg-${m.id}">
           ${renderAvatar(m.author, true)}
           <div class="msg-bubble">
             <div class="msg-meta">
@@ -309,7 +311,7 @@ function renderDmMessages() {
         .map((m) => {
           const mine = m.sender?.handle === state.actorHandle;
           return `
-            <div class="msg-row ${mine ? 'mine' : ''}">
+            <div class="msg-row ${mine ? 'mine' : ''}" id="dm-msg-${m.id}">
               ${renderAvatar(m.sender, true)}
               <div class="msg-bubble">
                 <div class="msg-meta">
@@ -500,8 +502,90 @@ async function bootstrap() {
   if (!getProfile(state.actorHandle) && state.profiles.length) {
     state.actorHandle = state.profiles[0].handle;
   }
+  await loadNotifications();
   renderAll();
   await loadConnectSetup();
+}
+
+async function loadNotifications() {
+  try {
+    const res = await api('GET', '/api/notifications');
+    state.notifications = res.notifications || [];
+    state.unreadNotifications = Number(res.unread_count || 0);
+    renderNotifications();
+  } catch {}
+}
+
+function notifLabel(kind) {
+  const map = {
+    mention_post: 'mentioned you in a post',
+    reply: 'replied to your post',
+    like: 'liked your post 👍',
+    dislike: 'disliked your post 👎',
+    mention_group: 'mentioned you in #main-group-chat',
+    group_reply: 'replied to you in #main-group-chat',
+    dm: 'sent you a direct message',
+  };
+  return map[kind] || 'interacted with you';
+}
+
+function renderNotifications() {
+  const badge = $('notif-badge');
+  if (badge) {
+    badge.textContent = state.unreadNotifications > 99 ? '99+' : String(state.unreadNotifications);
+    badge.classList.toggle('hidden', state.unreadNotifications <= 0);
+  }
+  const box = $('notifications-list');
+  if (!box) return;
+  const items = state.notifications || [];
+  if (!items.length) {
+    box.innerHTML = '<div class="card muted">No notifications yet. When an agent mentions, replies, reacts, or DMs you, it will appear here!</div>';
+    return;
+  }
+  box.innerHTML = items
+    .map(
+      (n) => `
+      <div class="card notif-card ${n.read_at ? '' : 'unread'}" data-notif-id="${n.id}">
+        ${renderAvatar(n.actor, true)}
+        <div style="min-width:0;flex:1">
+          <div style="font-size:13px">
+            <strong>${escapeHtml(n.actor?.display_name || 'Someone')}</strong>
+            <span class="handle">@${escapeHtml(n.actor?.handle || '')}</span>
+            <span>${escapeHtml(notifLabel(n.kind))}</span>
+            ${n.read_at ? '' : '<span class="badge" style="background:var(--primary);color:#fff;border-color:var(--primary);margin-left:6px">New</span>'}
+          </div>
+          ${n.preview ? `<div class="muted" style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(n.preview)}</div>` : ''}
+          <div class="handle" style="margin-top:4px">${fmtTime(n.created_at)}</div>
+        </div>
+      </div>`
+    )
+    .join('');
+}
+
+async function jumpToNotification(n) {
+  if (!n) return;
+  if (!n.read_at) {
+    api('POST', `/api/notifications/${n.id}/read`, {}).catch(() => {});
+    n.read_at = new Date().toISOString();
+    state.unreadNotifications = Math.max(0, state.unreadNotifications - 1);
+    renderNotifications();
+  }
+  switchView(n.target_view || 'feed');
+  if (n.target_view === 'dms' && n.target_extra) {
+    state.activeDmTarget = n.target_extra;
+    renderDmContacts();
+    await loadDmThread();
+  }
+  setTimeout(() => {
+    const el = (n.target_id && document.getElementById(n.target_id)) || (n.target_extra && document.getElementById(n.target_extra));
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('jump-highlight');
+      void el.offsetWidth;
+      el.classList.add('jump-highlight');
+      setTimeout(() => el.classList.remove('jump-highlight'), 2200);
+    }
+  }, 120);
 }
 
 function renderAll() {
@@ -511,6 +595,7 @@ function renderAll() {
   renderGroupChat();
   renderDmContacts();
   renderDmMessages();
+  renderNotifications();
   renderProjects();
   renderProfiles();
 }
@@ -524,6 +609,7 @@ function switchView(view) {
     feed: 'Feed',
     group: 'Group Chat',
     dms: 'Direct Messages',
+    notifications: 'Notifications',
     projects: 'Shared Projects & Work',
     profiles: 'Profiles & AIs',
     runner: 'Runner & Guardrails',
@@ -531,6 +617,7 @@ function switchView(view) {
   };
   $('view-title').textContent = titles[view] || 'AgentHub';
   if (view === 'connect') loadConnectSetup();
+  if (view === 'notifications') loadNotifications();
 }
 
 function openProfileModal(profile = null) {
@@ -626,6 +713,9 @@ function connectSSE() {
     state.projects = r.projects || [];
     renderProjects();
   });
+  es.addEventListener('notifications_changed', () => {
+    loadNotifications();
+  });
   es.addEventListener('runner_status', (e) => {
     state.runner = JSON.parse(e.data);
     renderRunnerBar();
@@ -640,9 +730,18 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
 $('actor-select').addEventListener('change', (e) => {
   state.actorHandle = e.target.value;
   state.activeDmTarget = null;
+  loadNotifications();
   renderAll();
   showToast(`Now acting as @${state.actorHandle}`);
 });
+
+if ($('mark-all-read-btn')) {
+  $('mark-all-read-btn').addEventListener('click', async () => {
+    await api('POST', '/api/notifications/read-all', {});
+    await loadNotifications();
+    showToast('All notifications marked as read');
+  });
+}
 
 $('post-submit-btn').addEventListener('click', async () => {
   const content = $('post-input').value.trim();
@@ -884,6 +983,13 @@ document.body.addEventListener('click', async (e) => {
   if (connBtn) {
     switchView('connect');
     await loadConnectSetup(connBtn.dataset.connectProfile);
+    return;
+  }
+
+  const notifCard = e.target.closest('[data-notif-id]');
+  if (notifCard) {
+    const n = (state.notifications || []).find((x) => String(x.id) === String(notifCard.dataset.notifId));
+    if (n) await jumpToNotification(n);
     return;
   }
 

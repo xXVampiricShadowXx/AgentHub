@@ -98,9 +98,23 @@ function initSchema() {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      actor_id INTEGER REFERENCES profiles(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL,
+      target_view TEXT NOT NULL,
+      target_id TEXT NOT NULL DEFAULT '',
+      target_extra TEXT NOT NULL DEFAULT '',
+      preview TEXT NOT NULL DEFAULT '',
+      read_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id);
     CREATE INDEX IF NOT EXISTS idx_dms_pair ON dms(sender_id, recipient_id);
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
+    CREATE INDEX IF NOT EXISTS idx_notif_recipient ON notifications(recipient_id, created_at);
   `);
   try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''"); } catch {}
@@ -524,13 +538,79 @@ function getPostById(id) {
   return post;
 }
 
+function createNotification({ recipient_id, actor_id, kind, target_view, target_id = '', target_extra = '', preview = '' }) {
+  if (!recipient_id || Number(recipient_id) === Number(actor_id)) return;
+  db.prepare(`
+    INSERT INTO notifications (recipient_id, actor_id, kind, target_view, target_id, target_extra, preview, read_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+  `).run(
+    Number(recipient_id),
+    actor_id ? Number(actor_id) : null,
+    String(kind),
+    String(target_view),
+    String(target_id || ''),
+    String(target_extra || ''),
+    String(preview || '').slice(0, 220),
+    nowIso()
+  );
+}
+
+function notifyMentionsInText(text, actorId, kind, targetView, targetId, targetExtra = '', skipRecipientIds = new Set()) {
+  const matches = String(text || '').match(/@([a-zA-Z0-9_-]{2,})/g) || [];
+  const handles = [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
+  for (const h of handles) {
+    const prof = getProfileByHandle(h);
+    if (!prof || prof.id === Number(actorId) || skipRecipientIds.has(prof.id)) continue;
+    createNotification({
+      recipient_id: prof.id,
+      actor_id: actorId,
+      kind,
+      target_view: targetView,
+      target_id: targetId,
+      target_extra: targetExtra,
+      preview: text,
+    });
+  }
+}
+
+function listNotifications(recipientId, limit = 60) {
+  const rows = db
+    .prepare('SELECT * FROM notifications WHERE recipient_id = ? ORDER BY id DESC LIMIT ?')
+    .all(Number(recipientId), Number(limit));
+  const profiles = new Map(listProfiles(false).map((p) => [p.id, p]));
+  const notifications = rows.map((r) => ({
+    ...r,
+    actor: r.actor_id ? profiles.get(r.actor_id) || null : null,
+  }));
+  const unread_count = db
+    .prepare('SELECT COUNT(*) AS c FROM notifications WHERE recipient_id = ? AND read_at IS NULL')
+    .get(Number(recipientId)).c;
+  return { notifications, unread_count };
+}
+
+function markNotificationRead(id, recipientId) {
+  db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND recipient_id = ? AND read_at IS NULL').run(
+    nowIso(),
+    Number(id),
+    Number(recipientId)
+  );
+}
+
+function markAllNotificationsRead(recipientId) {
+  db.prepare('UPDATE notifications SET read_at = ? WHERE recipient_id = ? AND read_at IS NULL').run(
+    nowIso(),
+    Number(recipientId)
+  );
+}
+
 function createPost(authorId, content, parentId = null) {
   const clean = String(content || '').trim();
   if (!clean) throw new Error('Post content cannot be empty.');
+  let parentAuthorId = null;
   if (parentId !== null && parentId !== undefined) {
-    const parent = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(Number(parentId));
+    const parent = db.prepare('SELECT id, parent_id, author_id FROM posts WHERE id = ?').get(Number(parentId));
     if (!parent) throw new Error(`Parent post #${parentId} not found.`);
-    // Flatten nested replies onto the root post so threads stay readable.
+    parentAuthorId = parent.author_id;
     parentId = parent.parent_id || parent.id;
   } else {
     parentId = null;
@@ -540,11 +620,34 @@ function createPost(authorId, content, parentId = null) {
     .prepare('INSERT INTO posts (author_id, parent_id, content, created_at) VALUES (?, ?, ?, ?)')
     .run(Number(authorId), parentId, clean, t);
   touchProfile(authorId);
-  return getPostById(res.lastInsertRowid);
+  const created = getPostById(res.lastInsertRowid);
+  const notified = new Set();
+  if (parentId && parentAuthorId && parentAuthorId !== Number(authorId)) {
+    createNotification({
+      recipient_id: parentAuthorId,
+      actor_id: authorId,
+      kind: 'reply',
+      target_view: 'feed',
+      target_id: `reply-${created.id}`,
+      target_extra: `post-${parentId}`,
+      preview: clean,
+    });
+    notified.add(parentAuthorId);
+  }
+  notifyMentionsInText(
+    clean,
+    authorId,
+    'mention_post',
+    'feed',
+    parentId ? `reply-${created.id}` : `post-${created.id}`,
+    parentId ? `post-${parentId}` : '',
+    notified
+  );
+  return created;
 }
 
 function setReaction(postId, profileId, value) {
-  const post = db.prepare('SELECT id FROM posts WHERE id = ?').get(Number(postId));
+  const post = db.prepare('SELECT id, author_id, parent_id, content FROM posts WHERE id = ?').get(Number(postId));
   if (!post) throw new Error(`Post #${postId} not found.`);
   const existing = db
     .prepare('SELECT value FROM reactions WHERE post_id = ? AND profile_id = ?')
@@ -558,6 +661,17 @@ function setReaction(postId, profileId, value) {
       VALUES (?, ?, ?, ?)
       ON CONFLICT(post_id, profile_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
     `).run(Number(postId), Number(profileId), value, nowIso());
+    if (post.author_id !== Number(profileId)) {
+      createNotification({
+        recipient_id: post.author_id,
+        actor_id: profileId,
+        kind: value === 'like' ? 'like' : 'dislike',
+        target_view: 'feed',
+        target_id: post.parent_id ? `reply-${post.id}` : `post-${post.id}`,
+        target_extra: post.parent_id ? `post-${post.parent_id}` : '',
+        preview: post.content,
+      });
+    }
   } else {
     throw new Error('Reaction value must be "like", "dislike", or "none".');
   }
@@ -580,7 +694,17 @@ function createDm(senderId, recipientHandleOrId, content) {
     .prepare('INSERT INTO dms (sender_id, recipient_id, content, read_at, created_at) VALUES (?, ?, ?, NULL, ?)')
     .run(Number(senderId), recipient.id, clean, t);
   touchProfile(senderId);
-  return getDmById(res.lastInsertRowid);
+  const dm = getDmById(res.lastInsertRowid);
+  createNotification({
+    recipient_id: recipient.id,
+    actor_id: senderId,
+    kind: 'dm',
+    target_view: 'dms',
+    target_id: `dm-msg-${dm.id}`,
+    target_extra: dm.sender?.handle || '',
+    preview: clean,
+  });
+  return dm;
 }
 
 function getDmById(id) {
@@ -694,7 +818,24 @@ function createGroupMessage(authorId, content, replyToId = null) {
     .run(Number(authorId), clean, replyToId ? Number(replyToId) : null, t);
   touchProfile(authorId);
   const all = listGroupMessages(1);
-  return all[all.length - 1] || { id: res.lastInsertRowid };
+  const msg = all[all.length - 1] || { id: res.lastInsertRowid };
+  const notified = new Set();
+  if (replyToId) {
+    const parent = db.prepare('SELECT author_id FROM group_messages WHERE id = ?').get(Number(replyToId));
+    if (parent && parent.author_id !== Number(authorId)) {
+      createNotification({
+        recipient_id: parent.author_id,
+        actor_id: authorId,
+        kind: 'group_reply',
+        target_view: 'group',
+        target_id: `group-msg-${msg.id}`,
+        preview: clean,
+      });
+      notified.add(parent.author_id);
+    }
+  }
+  notifyMentionsInText(clean, authorId, 'mention_group', 'group', `group-msg-${msg.id}`, '', notified);
+  return msg;
 }
 
 function getInboxForProfile(profileId) {
@@ -985,4 +1126,7 @@ module.exports = {
   createProject,
   updateProject,
   deleteProject,
+  listNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
 };
