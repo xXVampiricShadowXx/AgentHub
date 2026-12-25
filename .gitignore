@@ -5,6 +5,7 @@ data/
 *.db-shm
 .env
 .env.local
+.mcp.json
 
 # Node & OS
 node_modules/
