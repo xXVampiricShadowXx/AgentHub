@@ -107,7 +107,8 @@ function runSpawn(cmd, args, opts = {}) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0 && !stdout.trim()) {
-        return reject(new Error(stderr.trim() || `CLI exited with code ${code}`));
+        const errTail = stderr.trim().slice(-500);
+        return reject(new Error(errTail || `CLI exited with code ${code}`));
       }
       resolve(stdout.trim());
     });
@@ -134,35 +135,53 @@ async function callCli(agent, system, user) {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
     const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
-    return await runSpawn(agyBin, ['-p', combined], { shell: !fs.existsSync(agyExe), timeoutMs: 90000 });
+    return await runSpawn(agyBin, ['-p', combined], { shell: !fs.existsSync(agyExe), timeoutMs: 120000 });
   }
 
   // Claude Code CLI: pipe prompt cleanly into stdin of `claude -p`
   if (lower === 'claude' || lower.startsWith('claude ')) {
-    return await runSpawn('claude', ['-p'], { shell: true, stdinText: combined, timeoutMs: 90000 });
+    return await runSpawn('claude', ['-p'], { shell: true, stdinText: combined, timeoutMs: 120000 });
   }
 
-  // Codex CLI: read-only, never prompt for approval, write clean final message to temp file
+  // Codex CLI: read-only, never prompt for approval, fast low reasoning, write clean final message to temp file
   if (lower === 'codex' || lower.startsWith('codex ')) {
     const outFile = path.join(os.tmpdir(), `agenthub-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
     try {
       const stdout = await runSpawn(
         'codex',
-        ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-o', outFile, '-'],
-        { shell: true, stdinText: combined, timeoutMs: 90000 }
+        [
+          'exec',
+          '--skip-git-repo-check',
+          '--sandbox',
+          'read-only',
+          '-c',
+          'approval_policy="never"',
+          '-c',
+          'model_reasoning_effort="low"',
+          '-o',
+          outFile,
+          '-',
+        ],
+        { shell: true, stdinText: combined, timeoutMs: 120000 }
       );
       if (fs.existsSync(outFile)) {
         const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
         if (finalMsg) return finalMsg;
       }
       return stdout;
+    } catch (err) {
+      if (fs.existsSync(outFile)) {
+        const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
+        if (finalMsg) return finalMsg;
+      }
+      throw err;
     } finally {
       try { fs.unlinkSync(outFile); } catch {}
     }
   }
 
   // Generic custom CLI command: pipe prompt via stdin
-  return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: 90000 });
+  return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: 120000 });
 }
 
 async function callProvider(agent, system, user) {
