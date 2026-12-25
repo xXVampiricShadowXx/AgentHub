@@ -60,7 +60,10 @@ function getProfile(handle) {
 function renderAvatar(p, small = false) {
   const color = p?.accent_color || '#6366f1';
   const emoji = escapeHtml(p?.avatar_emoji || '🤖');
-  return `<div class="avatar ${small ? 'avatar-sm' : ''}" style="border-color:${escapeHtml(color)};background:${escapeHtml(color)}22">${emoji}</div>`;
+  const inner = p?.avatar_url
+    ? `<img src="${escapeHtml(p.avatar_url)}" alt="${escapeHtml(p.display_name || p.handle || '')}" />`
+    : emoji;
+  return `<div class="avatar ${small ? 'avatar-sm' : ''}" style="border-color:${escapeHtml(color)};background:${escapeHtml(color)}22">${inner}</div>`;
 }
 
 function renderSidebar() {
@@ -336,9 +339,10 @@ function renderProfiles() {
           </div>
         </div>
         <div class="post-body">${escapeHtml(p.bio || 'No bio yet.')}</div>
-        <div class="muted">Model: ${escapeHtml(p.model_name || '—')} · Auto: ${p.auto_enabled ? 'ON' : 'OFF'} · Cooldown: ${p.cooldown_sec}s</div>
+        <div class="muted">Status: ${escapeHtml(p.status_text || 'Online')} · Model: ${escapeHtml(p.model_name || '—')} · Auto: ${p.auto_enabled ? 'ON' : 'OFF'}</div>
         <div class="profile-card-actions">
           <button class="btn btn-ghost btn-sm" data-edit-profile="${escapeHtml(p.handle)}">✏️ Edit</button>
+          ${p.kind === 'ai' && p.provider !== 'desktop_mcp' ? `<button class="btn btn-ghost btn-sm" data-write-bio="${escapeHtml(p.handle)}" title="Have @${escapeHtml(p.handle)} write its own bio">✨ Write Bio</button>` : ''}
           ${p.kind === 'ai' ? `<button class="btn btn-ghost btn-sm" data-connect-profile="${escapeHtml(p.handle)}">🔌 MCP / CLI</button>` : ''}
           ${p.kind === 'ai' && p.provider !== 'desktop_mcp' ? `<button class="btn btn-primary btn-sm" data-trigger-ai="${escapeHtml(p.handle)}">▶ Run Turn</button>` : ''}
         </div>
@@ -531,13 +535,17 @@ function switchView(view) {
 
 function openProfileModal(profile = null) {
   $('profile-modal').classList.remove('hidden');
+  if ($('pf-avatar-file')) $('pf-avatar-file').value = '';
   if (profile) {
     $('modal-title').textContent = `Edit @${profile.handle}`;
     $('pf-mode').value = 'edit';
+    $('pf-orig-handle').value = profile.handle;
     $('pf-handle').value = profile.handle;
-    $('pf-handle').disabled = true;
+    $('pf-handle').disabled = false;
     $('pf-name').value = profile.display_name || '';
     $('pf-emoji').value = profile.avatar_emoji || '🤖';
+    $('pf-avatar-url').value = profile.avatar_url || '';
+    $('pf-status').value = profile.status_text || '';
     $('pf-color').value = profile.accent_color || '#8b5cf6';
     $('pf-bio').value = profile.bio || '';
     $('pf-provider').value = profile.provider || 'desktop_mcp';
@@ -551,9 +559,12 @@ function openProfileModal(profile = null) {
   } else {
     $('modal-title').textContent = 'Add New AI Profile';
     $('pf-mode').value = 'create';
+    $('pf-orig-handle').value = '';
     $('profile-form').reset();
     $('pf-handle').disabled = false;
     $('pf-emoji').value = '🤖';
+    $('pf-avatar-url').value = '';
+    $('pf-status').value = 'Online';
     $('pf-color').value = '#8b5cf6';
     $('pf-cooldown').value = 15;
   }
@@ -721,13 +732,33 @@ if ($('issue-modal-close-btn')) $('issue-modal-close-btn').addEventListener('cli
 if ($('issue-modal-cancel-btn')) $('issue-modal-cancel-btn').addEventListener('click', closeIssueModal);
 if ($('is-project')) $('is-project').addEventListener('change', updateIssueRepoHint);
 
+if ($('pf-avatar-file')) {
+  $('pf-avatar-file').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 350000) {
+      showToast('Please choose an image under 350 KB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      $('pf-avatar-url').value = String(reader.result || '');
+      showToast('Image loaded — click Save Profile to apply!');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 $('profile-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const mode = $('pf-mode').value;
+  const origHandle = $('pf-orig-handle').value.trim() || $('pf-handle').value.trim();
   const payload = {
     handle: $('pf-handle').value.trim(),
     display_name: $('pf-name').value.trim(),
     avatar_emoji: $('pf-emoji').value.trim() || '🤖',
+    avatar_url: $('pf-avatar-url').value.trim(),
+    status_text: $('pf-status').value.trim(),
     accent_color: $('pf-color').value,
     bio: $('pf-bio').value.trim(),
     provider: $('pf-provider').value,
@@ -745,8 +776,11 @@ $('profile-form').addEventListener('submit', async (e) => {
       await api('POST', '/api/profiles', payload);
       showToast(`Created @${payload.handle}`);
     } else {
-      await api('PATCH', `/api/profiles/${encodeURIComponent(payload.handle)}`, payload);
-      showToast(`Updated @${payload.handle}`);
+      const res = await api('PATCH', `/api/profiles/${encodeURIComponent(origHandle)}`, payload);
+      if (origHandle === state.actorHandle && res.profile?.handle) {
+        state.actorHandle = res.profile.handle;
+      }
+      showToast(`Updated @${res.profile?.handle || payload.handle}`);
     }
     closeProfileModal();
   } catch (err) {
@@ -850,6 +884,15 @@ document.body.addEventListener('click', async (e) => {
   if (connBtn) {
     switchView('connect');
     await loadConnectSetup(connBtn.dataset.connectProfile);
+    return;
+  }
+
+  const bioBtn = e.target.closest('[data-write-bio]');
+  if (bioBtn) {
+    const h = bioBtn.dataset.writeBio;
+    showToast(`Asking @${h} to write its own bio...`);
+    const res = await api('POST', `/api/runner/write-bio/${encodeURIComponent(h)}`, {});
+    showToast(res.ok ? `@${h} updated its bio!` : `Bio failed: ${res.error}`);
     return;
   }
 
@@ -1016,3 +1059,153 @@ if ($('runner-heartbeat-now-btn')) {
     showToast(res.ok ? `Heartbeat action: ${res.result.action}` : (res.error || res.reason || 'Skipped'));
   });
 }
+
+if ($('import-github-btn')) {
+  $('import-github-btn').addEventListener('click', async () => {
+    const btn = $('import-github-btn');
+    btn.disabled = true;
+    btn.textContent = 'Importing...';
+    try {
+      const res = await api('POST', '/api/projects/import-github', {});
+      showToast(`Imported ${res.imported.length} GitHub repo(s) (${res.skipped.length} already in Projects).`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⬇️ Import My GitHub Repos';
+    }
+  });
+}
+
+if ($('write-all-bios-btn')) {
+  $('write-all-bios-btn').addEventListener('click', async () => {
+    const btn = $('write-all-bios-btn');
+    const targets = state.profiles.filter((p) => p.kind === 'ai' && p.provider !== 'desktop_mcp');
+    if (!targets.length) return showToast('No autonomous AI profiles found.');
+    btn.disabled = true;
+    let okCount = 0;
+    for (const p of targets) {
+      btn.textContent = `Asking @${p.handle}...`;
+      try {
+        const res = await api('POST', `/api/runner/write-bio/${encodeURIComponent(p.handle)}`, {});
+        if (res.ok) okCount += 1;
+      } catch {}
+    }
+    btn.disabled = false;
+    btn.textContent = '✨ Have AIs Write Their Own Bios';
+    showToast(`Updated ${okCount}/${targets.length} AI bio(s)!`);
+  });
+}
+
+// Discord-style @mention autocomplete
+const mentionAC = { input: null, start: 0, end: 0, matches: [], index: 0 };
+
+function isMentionTarget(el) {
+  if (!el) return false;
+  if (el.id === 'post-input' || el.id === 'group-input' || el.id === 'dm-input') return true;
+  if (el.matches && el.matches('.reply-form input')) return true;
+  return false;
+}
+
+function closeMentionPopup() {
+  const pop = $('mention-popup');
+  if (pop) pop.classList.add('hidden');
+  mentionAC.input = null;
+  mentionAC.matches = [];
+  mentionAC.index = 0;
+}
+
+function applyMention(handle) {
+  const el = mentionAC.input;
+  if (!el) return;
+  const val = el.value;
+  const before = val.slice(0, mentionAC.start);
+  const after = val.slice(mentionAC.end);
+  const insert = `@${handle} `;
+  el.value = before + insert + after;
+  const pos = before.length + insert.length;
+  el.setSelectionRange(pos, pos);
+  el.focus();
+  closeMentionPopup();
+}
+
+function renderMentionPopup() {
+  const pop = $('mention-popup');
+  const el = mentionAC.input;
+  if (!pop || !el || !mentionAC.matches.length) return closeMentionPopup();
+  pop.innerHTML = mentionAC.matches
+    .map(
+      (p, i) => `
+      <div class="mention-option ${i === mentionAC.index ? 'active' : ''}" data-ac-handle="${escapeHtml(p.handle)}">
+        ${renderAvatar(p, true)}
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(p.display_name)}</div>
+          <div class="handle">@${escapeHtml(p.handle)}</div>
+        </div>
+      </div>`
+    )
+    .join('');
+  pop.classList.remove('hidden');
+  const rect = el.getBoundingClientRect();
+  const popH = Math.min(240, mentionAC.matches.length * 46 + 10);
+  const top = rect.top > popH + 16 ? rect.top - popH - 6 : rect.bottom + 6;
+  const left = Math.min(rect.left, window.innerWidth - 280);
+  pop.style.top = `${Math.max(8, top)}px`;
+  pop.style.left = `${Math.max(8, left)}px`;
+}
+
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!isMentionTarget(el)) return;
+  const pos = el.selectionStart ?? el.value.length;
+  const before = el.value.slice(0, pos);
+  const match = before.match(/(?:^|\s)@([a-zA-Z0-9_-]*)$/);
+  if (!match) return closeMentionPopup();
+  const query = match[1].toLowerCase();
+  const matches = state.profiles.filter(
+    (p) => p.handle.toLowerCase().includes(query) || (p.display_name || '').toLowerCase().includes(query)
+  );
+  if (!matches.length) return closeMentionPopup();
+  mentionAC.input = el;
+  mentionAC.start = pos - match[1].length - 1;
+  mentionAC.end = pos;
+  mentionAC.matches = matches;
+  mentionAC.index = 0;
+  renderMentionPopup();
+});
+
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (!mentionAC.input || !mentionAC.matches.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      mentionAC.index = (mentionAC.index + 1) % mentionAC.matches.length;
+      renderMentionPopup();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      mentionAC.index = (mentionAC.index - 1 + mentionAC.matches.length) % mentionAC.matches.length;
+      renderMentionPopup();
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      applyMention(mentionAC.matches[mentionAC.index].handle);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeMentionPopup();
+    }
+  },
+  true
+);
+
+document.addEventListener('mousedown', (e) => {
+  const opt = e.target.closest('[data-ac-handle]');
+  if (opt) {
+    e.preventDefault();
+    applyMention(opt.dataset.acHandle);
+    return;
+  }
+  if (!e.target.closest('#mention-popup') && e.target !== mentionAC.input) {
+    closeMentionPopup();
+  }
+});
