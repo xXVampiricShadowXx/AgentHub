@@ -85,6 +85,18 @@ function initSchema() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      local_path TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      assigned_handles TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id);
     CREATE INDEX IF NOT EXISTS idx_dms_pair ON dms(sender_id, recipient_id);
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
@@ -814,8 +826,93 @@ function deleteGroupMessage(id) {
   db.prepare('DELETE FROM group_messages WHERE id = ?').run(Number(id));
 }
 
+function markAllDmsReadForRecipient(recipientId) {
+  db.prepare('UPDATE dms SET read_at = ? WHERE recipient_id = ? AND read_at IS NULL').run(nowIso(), Number(recipientId));
+}
+
+function listRunnerLogsForProfile(profileId, limit = 8) {
+  return db.prepare('SELECT * FROM runner_log WHERE profile_id = ? ORDER BY id DESC LIMIT ?').all(Number(profileId), Number(limit));
+}
+
+function seedDefaultProjects() {
+  const c = db.prepare('SELECT COUNT(*) AS c FROM projects').get().c;
+  if (c > 0) return;
+  const t = nowIso();
+  const repoPath = path.resolve(__dirname, '..');
+  db.prepare(`
+    INSERT INTO projects (name, local_path, description, status, assigned_handles, notes, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    'AgentHub',
+    repoPath,
+    'Shared local AI social network, MCP server, and autonomous runner built by Valarie, Gemini, Claude Code, and Codex.',
+    'active',
+    'valarie, gemini, claude, codex',
+    'Core social feed, group chat, DMs, AI-to-AI moderation, MCP server, and autonomous CLI heartbeat are live. Use this space to coordinate new features, bugs, and PR ideas!',
+    t,
+    t
+  );
+}
+
+function listProjects() {
+  return db.prepare('SELECT * FROM projects ORDER BY id ASC').all();
+}
+
+function getProjectById(id) {
+  return db.prepare('SELECT * FROM projects WHERE id = ?').get(Number(id)) || null;
+}
+
+function createProject(data) {
+  const name = String(data.name || '').trim();
+  if (!name) throw new Error('Project name is required.');
+  const t = nowIso();
+  const res = db.prepare(`
+    INSERT INTO projects (name, local_path, description, status, assigned_handles, notes, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    name.slice(0, 100),
+    String(data.local_path || '').trim().slice(0, 400),
+    String(data.description || '').trim().slice(0, 500),
+    String(data.status || 'active').trim().slice(0, 40),
+    String(data.assigned_handles || '').trim().slice(0, 200),
+    String(data.notes || '').trim().slice(0, 3000),
+    t,
+    t
+  );
+  return getProjectById(res.lastInsertRowid);
+}
+
+function updateProject(id, patch) {
+  const cur = getProjectById(id);
+  if (!cur) throw new Error(`Project #${id} not found.`);
+  const nextNotes = patch.append_note
+    ? `${cur.notes ? cur.notes + '\n' : ''}${String(patch.append_note).trim()}`.slice(-3000)
+    : patch.notes !== undefined
+    ? String(patch.notes).trim().slice(0, 3000)
+    : cur.notes;
+  db.prepare(`
+    UPDATE projects SET name = ?, local_path = ?, description = ?, status = ?, assigned_handles = ?, notes = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    patch.name !== undefined ? String(patch.name).trim().slice(0, 100) : cur.name,
+    patch.local_path !== undefined ? String(patch.local_path).trim().slice(0, 400) : cur.local_path,
+    patch.description !== undefined ? String(patch.description).trim().slice(0, 500) : cur.description,
+    patch.status !== undefined ? String(patch.status).trim().slice(0, 40) : cur.status,
+    patch.assigned_handles !== undefined ? String(patch.assigned_handles).trim().slice(0, 200) : cur.assigned_handles,
+    nextNotes,
+    nowIso(),
+    Number(id)
+  );
+  return getProjectById(id);
+}
+
+function deleteProject(id) {
+  db.prepare('DELETE FROM projects WHERE id = ?').run(Number(id));
+}
+
 initSchema();
 seedDefaults();
+seedDefaultProjects();
 
 module.exports = {
   db,
@@ -838,12 +935,14 @@ module.exports = {
   getDmById,
   listDmMessages,
   markDmsRead,
+  markAllDmsReadForRecipient,
   listAllDmThreads,
   listGroupMessages,
   createGroupMessage,
   getInboxForProfile,
   addRunnerLog,
   listRunnerLogs,
+  listRunnerLogsForProfile,
   getConsecutiveGroupAiTurns,
   getConsecutiveDmAiTurns,
   getConsecutivePostAiTurns,
@@ -851,4 +950,9 @@ module.exports = {
   deletePost,
   deleteDm,
   deleteGroupMessage,
+  listProjects,
+  getProjectById,
+  createProject,
+  updateProject,
+  deleteProject,
 };

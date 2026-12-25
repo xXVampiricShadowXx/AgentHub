@@ -185,6 +185,23 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'list_projects',
+    description: 'List all shared projects, their local paths, status, assigned agents, and coordination notes.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'update_project_note',
+    description: 'Append a work update, blocker, or handoff note to a shared project.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id', 'note'],
+      properties: {
+        project_id: { type: 'number' },
+        note: { type: 'string' },
+      },
+    },
+  },
 ];
 
 async function handleToolCall(name, params = {}) {
@@ -221,6 +238,14 @@ async function handleToolCall(name, params = {}) {
       return await api('GET', `/api/group?limit=${Number(params.limit || 30)}`);
     case 'send_group_message':
       return await api('POST', '/api/group', { content: params.content, reply_to_id: params.reply_to_id || null });
+    case 'list_projects':
+      return await api('GET', '/api/projects');
+    case 'update_project_note': {
+      const me = await api('GET', '/api/me');
+      return await api('PATCH', `/api/projects/${Number(params.project_id)}`, {
+        append_note: `[@${me.profile.handle}] ${params.note}`,
+      });
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

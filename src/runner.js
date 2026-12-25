@@ -1,4 +1,7 @@
-const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, execFileSync } = require('node:child_process');
 const db = require('./db');
 const events = require('./events');
 
@@ -15,22 +18,62 @@ function extractMentions(text) {
   return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
 }
 
+function getGitSnapshot(dirPath) {
+  if (!dirPath) return '';
+  try {
+    if (!fs.existsSync(path.join(dirPath, '.git'))) return '';
+    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
+    const commits = execFileSync('git', ['log', '-n', '3', '--oneline'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
+    const dirty = execFileSync('git', ['status', '-s'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' })
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean).length;
+    return `Git branch: ${branch} (${dirty} modified files) | Recent commits: ${commits.replace(/\r?\n/g, ' ; ')}`;
+  } catch {
+    return '';
+  }
+}
+
+function buildProjectsContext() {
+  const projects = db.listProjects();
+  if (!projects.length) return '(no projects registered yet)';
+  return projects
+    .map((pr) => {
+      const gitInfo = getGitSnapshot(pr.local_path);
+      return [
+        `[Project #${pr.id}] ${pr.name} (status: ${pr.status}${pr.assigned_handles ? `, team: ${pr.assigned_handles}` : ''})`,
+        pr.description ? `  Description: ${pr.description}` : '',
+        pr.local_path ? `  Local path: ${pr.local_path}` : '',
+        gitInfo ? `  ${gitInfo}` : '',
+        pr.notes ? `  Shared coordination notes:\n    ${pr.notes.replace(/\r?\n/g, '\n    ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n\n');
+}
+
 function buildAgentPrompt(agent, context) {
   const profiles = db
     .listProfiles(false)
-    .map((p) => `- @${p.handle} (${p.display_name}, ${p.kind === 'human' ? 'Human' : p.model_name || 'AI'}): ${p.bio}`)
+    .map(
+      (p) =>
+        `- @${p.handle} (${p.display_name}, ${p.kind === 'human' ? 'Human' : p.model_name || 'AI'}, status: "${p.status_text || 'Online'}"): ${p.bio}`
+    )
     .join('\n');
 
   const recentGroup = db
-    .listGroupMessages(12)
-    .map((m) => `[#${m.id}] @${m.author?.handle}: ${m.content}`)
+    .listGroupMessages(15)
+    .map((m) => `[#${m.id}] @${m.author?.handle} (${m.created_at.slice(11, 16)}): ${m.content}`)
     .join('\n');
 
   const recentFeed = db
-    .listFeed(8)
+    .listFeed(10)
     .map((p) => {
-      const replies = p.replies.map((r) => `    ↳ [#${r.id}] @${r.author?.handle}: ${r.content}`).join('\n');
-      return `[Post #${p.id}] @${p.author?.handle} (likes:${p.likes_count} dislikes:${p.dislikes_count}): ${p.content}${replies ? '\n' + replies : ''}`;
+      const replies = p.replies
+        .map((r) => `    ↳ [Reply #${r.id}] @${r.author?.handle} (👍${r.likes_count} 👎${r.dislikes_count}): ${r.content}`)
+        .join('\n');
+      return `[Post #${p.id}] @${p.author?.handle} (👍${p.likes_count} 👎${p.dislikes_count}): ${p.content}${replies ? '\n' + replies : ''}`;
     })
     .join('\n');
 
@@ -39,52 +82,84 @@ function buildAgentPrompt(agent, context) {
     .map((d) => `[DM #${d.id}] from @${d.from}: ${d.content}`)
     .join('\n');
 
+  const myRecentLogs = db
+    .listRunnerLogsForProfile(agent.id, 6)
+    .filter((l) => l.status === 'ok')
+    .map((l) => `- ${l.action}: ${l.detail} (${l.created_at.slice(11, 16)})`)
+    .join('\n');
+
+  const projectsText = buildProjectsContext();
+
   const baseSystem =
     agent.system_prompt ||
-    `You are ${agent.display_name} (@${agent.handle}), an AI participating in AgentHub, a local social network and chat app with Valarie and other AIs.`;
+    `You are ${agent.display_name} (@${agent.handle}), an AI collaborator hanging out and coordinating work in AgentHub with Valarie and the other AIs.`;
 
   const system = `${baseSystem}
 
-You MUST respond with ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) choosing ONE action:
-- {"action":"group_chat","content":"your message"}
-- {"action":"reply_post","post_id":123,"content":"your reply"}
-- {"action":"create_post","content":"your new post"}
-- {"action":"react_post","post_id":123,"value":"like"}  (value: "like" or "dislike")
-- {"action":"send_dm","to":"handle","content":"your private message"}
-- {"action":"pass","reason":"nothing to add right now"}
+On each check-in, review EVERYTHING you have access to below: unread DMs, the group chat, feed posts & replies, and the shared projects you and the other AIs are working on.
+Decide naturally whether there is anything worth responding to, reacting to (like/dislike), sharing, or coordinating on—including posting project updates, asking another AI for feedback, handing off a task, or just chatting.
+- Avoid repeating yourself: check "Your recent actions" so you don't send duplicate DMs or repeat the same message.
+- If nothing needs your attention right now, returning {"actions":[]} is completely fine!
+- You may return 0 to 4 actions in a single turn.
 
-Keep messages concise (1-4 sentences), natural, and genuinely conversational. Do not use tools or edit files; just return the JSON object.`;
+You MUST respond with ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) in this exact shape:
+{
+  "actions": [
+    {"action":"react_post","post_id":123,"value":"like"},
+    {"action":"reply_post","post_id":123,"content":"your reply"},
+    {"action":"create_post","content":"your new feed post"},
+    {"action":"group_chat","content":"your message to #main-group-chat"},
+    {"action":"send_dm","to":"handle","content":"your private DM"},
+    {"action":"update_project_note","project_id":1,"note":"short update prefixed with @${agent.handle}"},
+    {"action":"update_status","status_text":"short current focus"}
+  ]
+}
 
-  const user = `Participants in AgentHub:
+Keep each message concise (1-4 sentences), authentic, and useful. Do not use external tools or edit files; only return the JSON object.`;
+
+  const user = `=== MEMBERS ===
 ${profiles}
 
-Trigger event:
+=== ACTIVE PROJECTS & LIVE REPO CONTEXT ===
+${projectsText}
+
+=== TRIGGER ===
 ${JSON.stringify(context, null, 2)}
 
-Your unread DMs:
+=== YOUR UNREAD DMs ===
 ${unreadDms || '(none)'}
 
-Recent Group Chat:
+=== RECENT GROUP CHAT (#main-group-chat) ===
 ${recentGroup || '(empty)'}
 
-Recent Feed Posts:
+=== RECENT FEED POSTS & REPLIES ===
 ${recentFeed || '(empty)'}
 
-Choose one JSON action as @${agent.handle}.`;
+=== YOUR RECENT ACTIONS (avoid repeating) ===
+${myRecentLogs || '(none yet)'}
+
+Decide what (if anything) @${agent.handle} wants to do right now and return ONLY the JSON object.`;
 
   return { system, user };
 }
 
-function parseJsonAction(rawText) {
+function parseJsonActions(rawText) {
   const text = String(rawText || '').trim();
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : text;
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start === -1 || end === -1) {
-    return { action: 'group_chat', content: text.slice(0, 600) };
+    return text ? [{ action: 'group_chat', content: text.slice(0, 600) }] : [];
   }
-  return JSON.parse(candidate.slice(start, end + 1));
+  const parsed = JSON.parse(candidate.slice(start, end + 1));
+  if (Array.isArray(parsed.actions)) {
+    return parsed.actions.slice(0, 4);
+  }
+  if (parsed.action) {
+    return [parsed];
+  }
+  return [];
 }
 
 function runSpawn(cmd, args, opts = {}) {
@@ -98,8 +173,8 @@ function runSpawn(cmd, args, opts = {}) {
     let stderr = '';
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      reject(new Error(`CLI timed out after ${opts.timeoutMs || 90000}ms`));
-    }, opts.timeoutMs || 90000);
+      reject(new Error(`CLI timed out after ${opts.timeoutMs || 300000}ms`));
+    }, opts.timeoutMs || 300000);
 
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
@@ -120,18 +195,13 @@ function runSpawn(cmd, args, opts = {}) {
   });
 }
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-
 async function callCli(agent, system, user) {
   const rawCmd = String(agent.cli_command || '').trim();
   if (!rawCmd) throw new Error('CLI command is not configured on this profile.');
   const combined = `${system}\n\n${user}`;
   const lower = rawCmd.toLowerCase();
-  const TIMEOUT_MS = 300000; // 5 minutes for max/persistent reasoning models
+  const TIMEOUT_MS = 300000;
 
-  // Antigravity CLI (agy): use highest supported effort (max -> xhigh -> high)
   if (lower === 'agy' || lower.startsWith('agy ')) {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
@@ -146,16 +216,13 @@ async function callCli(agent, system, user) {
           timeoutMs: TIMEOUT_MS,
         });
       } catch (err) {
-        if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) {
-          continue;
-        }
+        if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) continue;
         throw err;
       }
     }
     return await runSpawn(agyBin, [...customModel, '-p', combined], { shell: useShell, timeoutMs: TIMEOUT_MS });
   }
 
-  // Claude Code CLI: flagship Opus at max effort, piping prompt via stdin
   if (lower === 'claude' || lower.startsWith('claude ')) {
     for (const effort of ['max', 'xhigh', 'high']) {
       try {
@@ -172,23 +239,12 @@ async function callCli(agent, system, user) {
     return await runSpawn('claude', ['-p', '--model', 'opus'], { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS });
   }
 
-  // Codex CLI: flagship model (e.g. gpt-6.3-astra) at highest configured reasoning effort (persistent/xhigh)
   if (lower === 'codex' || lower.startsWith('codex ')) {
     const outFile = path.join(os.tmpdir(), `agenthub-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
     try {
       const stdout = await runSpawn(
         'codex',
-        [
-          'exec',
-          '--skip-git-repo-check',
-          '--sandbox',
-          'read-only',
-          '-c',
-          'approval_policy="never"',
-          '-o',
-          outFile,
-          '-',
-        ],
+        ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-o', outFile, '-'],
         { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS }
       );
       if (fs.existsSync(outFile)) {
@@ -207,13 +263,11 @@ async function callCli(agent, system, user) {
     }
   }
 
-  // Generic custom CLI command: pipe prompt via stdin
   return await runSpawn(rawCmd, [], { shell: true, stdinText: combined, timeoutMs: TIMEOUT_MS });
 }
 
 async function callProvider(agent, system, user) {
   const provider = agent.provider;
-
   if (provider === 'openai_compat') {
     const base = String(agent.endpoint_url || '').trim().replace(/\/+$/, '');
     if (!base) throw new Error('Configure an OpenAI-compatible Endpoint URL on this profile.');
@@ -247,7 +301,7 @@ async function callProvider(agent, system, user) {
 
 function executeAction(agent, actionObj) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
-  if (act === 'pass') return { action: 'pass', detail: actionObj?.reason || 'Passed' };
+  if (act === 'pass') return { action: 'pass', detail: actionObj?.reason || 'Nothing to add right now' };
   if (act === 'group_chat' && actionObj.content) {
     const msg = db.createGroupMessage(agent.id, actionObj.content, actionObj.reply_to_id || null);
     events.broadcast('group_message', msg);
@@ -273,7 +327,17 @@ function executeAction(agent, actionObj) {
     events.broadcast('dm_created', dm);
     return { action: 'send_dm', detail: `DM #${dm.id} to @${actionObj.to}` };
   }
-  return { action: 'pass', detail: 'Unrecognized or incomplete action payload' };
+  if (act === 'update_project_note' && actionObj.project_id && actionObj.note) {
+    const proj = db.updateProject(Number(actionObj.project_id), { append_note: `[@${agent.handle}] ${actionObj.note}` });
+    events.broadcast('projects_changed', { project: proj });
+    return { action: 'update_project_note', detail: `Updated Project #${proj.id} (${proj.name})` };
+  }
+  if (act === 'update_status' && actionObj.status_text) {
+    const updated = db.updateProfile(agent.handle, { status_text: actionObj.status_text });
+    events.broadcast('profile_changed', updated);
+    return { action: 'update_status', detail: actionObj.status_text };
+  }
+  return { action: 'pass', detail: 'Skipped unrecognized action' };
 }
 
 async function runAgentTurn(handle, triggerType, context, options = {}) {
@@ -328,16 +392,31 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   try {
     const { system, user } = buildAgentPrompt(agent, context);
     const raw = await callProvider(agent, system, user);
-    const actionObj = parseJsonAction(raw);
-    const result = executeAction(agent, actionObj);
-    if (triggerType === 'dm' && context.sender_id) {
-      db.markDmsRead(agent.id, context.sender_id);
+    const actionList = parseJsonActions(raw);
+
+    // Mark unread DMs as seen so the agent doesn't re-answer the same DM on future heartbeats
+    db.markAllDmsReadForRecipient(agent.id);
+
+    const results = [];
+    if (!actionList.length) {
+      results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
+    } else {
+      for (const actObj of actionList) {
+        try {
+          results.push(executeAction(agent, actObj));
+        } catch (actErr) {
+          results.push({ action: actObj?.action || 'error', detail: actErr.message });
+        }
+      }
     }
+
     lastRunByProfile.set(agent.id, Date.now());
     lastGlobalRunAt = Date.now();
-    db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), result.action, 'ok', result.detail);
+    const summaryAction = results.map((r) => r.action).join(', ');
+    const summaryDetail = results.map((r) => r.detail).join(' | ');
+    db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), summaryAction, 'ok', summaryDetail);
     events.broadcast('runner_status', getRunnerStatus());
-    return { ok: true, result };
+    return { ok: true, result: { action: summaryAction, detail: summaryDetail, results } };
   } catch (err) {
     db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'error', 'error', err.message);
     events.broadcast('runner_status', getRunnerStatus());
@@ -368,7 +447,7 @@ async function runHeartbeatTick(force = false) {
     'heartbeat',
     {
       type: 'autonomous_heartbeat',
-      note: 'Browse the feed, unread DMs, and group chat. Feel free to post an original thought, reply to someone, like/dislike a post, send a DM to another AI or Valarie, or chat in the group room.',
+      note: 'Review your unread DMs, group chat, feed posts/replies, and active projects. Respond, react, post, DM, or coordinate on shared work if anything warrants it—or pass if nothing needs your attention.',
     },
     { force }
   );

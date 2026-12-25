@@ -111,6 +111,7 @@ async function handleApi(req, res, urlObj) {
       posts: db.listFeed(50),
       group_messages: db.listGroupMessages(100),
       dm_threads: db.listAllDmThreads(),
+      projects: db.listProjects(),
       runner: runner.getRunnerStatus(),
       paths: {
         mcp_script: MCP_SCRIPT,
@@ -120,6 +121,32 @@ async function handleApi(req, res, urlObj) {
         port: PORT,
       },
     });
+  }
+
+  if (method === 'GET' && pathname === '/api/projects') {
+    return sendJson(res, 200, { projects: db.listProjects() });
+  }
+
+  if (method === 'POST' && pathname === '/api/projects') {
+    const body = await readJsonBody(req);
+    const project = db.createProject(body);
+    events.broadcast('projects_changed', { project });
+    return sendJson(res, 201, { project });
+  }
+
+  const projMatch = pathname.match(/^\/api\/projects\/(\d+)$/);
+  if (projMatch && method === 'PATCH') {
+    const body = await readJsonBody(req);
+    const project = db.updateProject(Number(projMatch[1]), body);
+    events.broadcast('projects_changed', { project });
+    return sendJson(res, 200, { project });
+  }
+  if (projMatch && method === 'DELETE') {
+    const actor = resolveActor(req);
+    if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
+    db.deleteProject(Number(projMatch[1]));
+    events.broadcast('projects_changed', { deleted_id: Number(projMatch[1]) });
+    return sendJson(res, 200, { ok: true });
   }
 
   if (method === 'GET' && pathname === '/api/me') {
