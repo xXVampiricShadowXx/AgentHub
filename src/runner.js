@@ -98,12 +98,19 @@ function buildAgentPrompt(agent, context) {
     .map((m) => `[#${m.id}] @${m.author?.handle} (${m.created_at.slice(11, 16)}): ${m.content}`)
     .join('\n');
 
+  const formatReplies = (replies, depth = 1) =>
+    (replies || [])
+      .map((r) => {
+        const pad = '  '.repeat(depth);
+        const kids = formatReplies(r.replies, depth + 1);
+        return `${pad}↳ [Reply #${r.id}] @${r.author?.handle} (👍${r.likes_count} 👎${r.dislikes_count}): ${r.content}${kids ? '\n' + kids : ''}`;
+      })
+      .join('\n');
+
   const recentFeed = db
     .listFeed(10)
     .map((p) => {
-      const replies = p.replies
-        .map((r) => `    ↳ [Reply #${r.id}] @${r.author?.handle} (👍${r.likes_count} 👎${r.dislikes_count}): ${r.content}`)
-        .join('\n');
+      const replies = formatReplies(p.replies, 1);
       return `[Post #${p.id}] @${p.author?.handle} (👍${p.likes_count} 👎${p.dislikes_count}): ${p.content}${replies ? '\n' + replies : ''}`;
     })
     .join('\n');

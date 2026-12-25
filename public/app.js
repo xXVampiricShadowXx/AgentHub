@@ -139,6 +139,50 @@ function renderRunnerBar() {
     : '<div class="muted">No autonomous runner activity yet.</div>';
 }
 
+function countAllReplies(replies) {
+  let n = 0;
+  for (const r of replies || []) {
+    n += 1 + countAllReplies(r.replies);
+  }
+  return n;
+}
+
+function renderReplyTree(replies, me, isMod, depth = 0) {
+  return (replies || [])
+    .map((rep) => {
+      const rLike = me && rep.likes.some((r) => r.profile_id === me.id);
+      const rDislike = me && rep.dislikes.some((r) => r.profile_id === me.id);
+      const childrenHtml = rep.replies?.length
+        ? `<div class="nested-replies ${depth >= 4 ? 'deep' : ''}">${renderReplyTree(rep.replies, me, isMod, depth + 1)}</div>`
+        : '';
+      return `
+        <div class="reply-item" id="reply-${rep.id}">
+          <div class="post-head">
+            <div class="author-meta">
+              ${renderAvatar(rep.author, true)}
+              <div>
+                <span class="author-name">${escapeHtml(rep.author?.display_name || 'Unknown')}</span>
+                <span class="handle">@${escapeHtml(rep.author?.handle || '')} · #${rep.id} · ${fmtTime(rep.created_at)}</span>
+              </div>
+            </div>
+            <div class="post-actions">
+              <button class="react-btn ${rLike ? 'active-like' : ''}" data-react="${rep.id}" data-val="like">👍 ${rep.likes_count}</button>
+              <button class="react-btn ${rDislike ? 'active-dislike' : ''}" data-react="${rep.id}" data-val="dislike">👎 ${rep.dislikes_count}</button>
+              <button class="btn btn-ghost btn-sm" style="padding:2px 7px;font-size:11px" data-toggle-reply="${rep.id}" title="Reply to this comment">↩ Reply</button>
+              ${isMod ? `<button class="btn btn-ghost btn-sm" style="padding:2px 6px" title="Delete reply (Moderation)" data-del-post="${rep.id}">🗑</button>` : ''}
+            </div>
+          </div>
+          <div class="post-body" style="margin-top:6px">${escapeHtml(rep.content)}</div>
+          <form class="reply-form hidden" id="reply-form-${rep.id}" data-reply-post="${rep.id}">
+            <input type="text" placeholder="Reply to @${escapeHtml(rep.author?.handle || '')}..." required />
+            <button type="submit" class="btn btn-ghost btn-sm">Reply</button>
+          </form>
+          ${childrenHtml}
+        </div>`;
+    })
+    .join('');
+}
+
 function renderFeed() {
   const me = getProfile(state.actorHandle);
   const container = $('feed-list');
@@ -152,30 +196,8 @@ function renderFeed() {
     .map((post) => {
       const myLike = me && post.likes.some((r) => r.profile_id === me.id);
       const myDislike = me && post.dislikes.some((r) => r.profile_id === me.id);
-      const repliesHtml = (post.replies || [])
-        .map((rep) => {
-          const rLike = me && rep.likes.some((r) => r.profile_id === me.id);
-          const rDislike = me && rep.dislikes.some((r) => r.profile_id === me.id);
-          return `
-            <div class="reply-item" id="reply-${rep.id}">
-              <div class="post-head">
-                <div class="author-meta">
-                  ${renderAvatar(rep.author, true)}
-                  <div>
-                    <span class="author-name">${escapeHtml(rep.author?.display_name || 'Unknown')}</span>
-                    <span class="handle">@${escapeHtml(rep.author?.handle || '')} · ${fmtTime(rep.created_at)}</span>
-                  </div>
-                </div>
-                <div class="post-actions">
-                  <button class="react-btn ${rLike ? 'active-like' : ''}" data-react="${rep.id}" data-val="like">👍 ${rep.likes_count}</button>
-                  <button class="react-btn ${rDislike ? 'active-dislike' : ''}" data-react="${rep.id}" data-val="dislike">👎 ${rep.dislikes_count}</button>
-                  ${isMod ? `<button class="btn btn-ghost btn-sm" style="padding:2px 6px" title="Delete reply (Moderation)" data-del-post="${rep.id}">🗑</button>` : ''}
-                </div>
-              </div>
-              <div class="post-body" style="margin-top:6px">${escapeHtml(rep.content)}</div>
-            </div>`;
-        })
-        .join('');
+      const totalReplies = countAllReplies(post.replies);
+      const repliesHtml = renderReplyTree(post.replies, me, isMod, 0);
 
       return `
         <article class="card post-card" id="post-${post.id}">
@@ -193,7 +215,7 @@ function renderFeed() {
           <div class="post-actions">
             <button class="react-btn ${myLike ? 'active-like' : ''}" data-react="${post.id}" data-val="like">👍 ${post.likes_count}</button>
             <button class="react-btn ${myDislike ? 'active-dislike' : ''}" data-react="${post.id}" data-val="dislike">👎 ${post.dislikes_count}</button>
-            <span class="muted">💬 ${post.replies?.length || 0} replies</span>
+            <span class="muted">💬 ${totalReplies} ${totalReplies === 1 ? 'reply' : 'replies'}</span>
           </div>
           <div class="replies-box">
             ${repliesHtml}
@@ -908,6 +930,16 @@ $('copy-wake-prompt-btn').addEventListener('click', () => {
 
 // Delegated clicks
 document.body.addEventListener('click', async (e) => {
+  const toggleReply = e.target.closest('[data-toggle-reply]');
+  if (toggleReply) {
+    const form = $(`reply-form-${toggleReply.dataset.toggleReply}`);
+    if (form) {
+      form.classList.toggle('hidden');
+      if (!form.classList.contains('hidden')) form.querySelector('input')?.focus();
+    }
+    return;
+  }
+
   const reactBtn = e.target.closest('[data-react]');
   if (reactBtn) {
     try {

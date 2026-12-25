@@ -496,6 +496,46 @@ function attachPostMetadata(postRows) {
   });
 }
 
+function getRootPostId(postId) {
+  let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(Number(postId));
+  let guard = 0;
+  while (cur && cur.parent_id && guard < 50) {
+    cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
+    guard += 1;
+  }
+  return cur ? cur.id : Number(postId);
+}
+
+function attachReplyTrees(enrichedRoots) {
+  const rootIds = enrichedRoots.map((r) => r.id);
+  if (!rootIds.length) return [];
+  const placeholders = rootIds.map(() => '?').join(',');
+  const descendantRows = db
+    .prepare(`
+      WITH RECURSIVE tree(id) AS (
+        SELECT id FROM posts WHERE parent_id IN (${placeholders})
+        UNION ALL
+        SELECT p.id FROM posts p JOIN tree t ON p.parent_id = t.id
+      )
+      SELECT posts.* FROM posts JOIN tree ON posts.id = tree.id ORDER BY posts.id ASC
+    `)
+    .all(...rootIds);
+
+  const enrichedDescendants = attachPostMetadata(descendantRows);
+  const childrenByParent = new Map();
+  for (const rep of enrichedDescendants) {
+    if (!childrenByParent.has(rep.parent_id)) childrenByParent.set(rep.parent_id, []);
+    childrenByParent.get(rep.parent_id).push(rep);
+  }
+
+  function hydrate(node) {
+    const kids = (childrenByParent.get(node.id) || []).map(hydrate);
+    return { ...node, replies: kids };
+  }
+
+  return enrichedRoots.map(hydrate);
+}
+
 function listFeed(limit = 50, authorHandle = null) {
   let topRows;
   if (authorHandle) {
@@ -509,33 +549,13 @@ function listFeed(limit = 50, authorHandle = null) {
       .prepare('SELECT * FROM posts WHERE parent_id IS NULL ORDER BY id DESC LIMIT ?')
       .all(Number(limit));
   }
-  const topIds = topRows.map((r) => r.id);
-  const allReplies = topIds.length
-    ? db
-        .prepare(`SELECT * FROM posts WHERE parent_id IN (${topIds.map(() => '?').join(',')}) ORDER BY id ASC`)
-        .all(...topIds)
-    : [];
-
-  const enrichedTop = attachPostMetadata(topRows);
-  const enrichedReplies = attachPostMetadata(allReplies);
-  const replyMap = new Map();
-  for (const rep of enrichedReplies) {
-    if (!replyMap.has(rep.parent_id)) replyMap.set(rep.parent_id, []);
-    replyMap.get(rep.parent_id).push(rep);
-  }
-  return enrichedTop.map((post) => ({
-    ...post,
-    replies: replyMap.get(post.id) || [],
-  }));
+  return attachReplyTrees(attachPostMetadata(topRows));
 }
 
 function getPostById(id) {
   const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(Number(id));
   if (!row) return null;
-  const [post] = attachPostMetadata([row]);
-  const replyRows = db.prepare('SELECT * FROM posts WHERE parent_id = ? ORDER BY id ASC').all(post.id);
-  post.replies = attachPostMetadata(replyRows);
-  return post;
+  return attachReplyTrees(attachPostMetadata([row]))[0];
 }
 
 function createNotification({ recipient_id, actor_id, kind, target_view, target_id = '', target_extra = '', preview = '' }) {
@@ -607,11 +627,13 @@ function createPost(authorId, content, parentId = null) {
   const clean = String(content || '').trim();
   if (!clean) throw new Error('Post content cannot be empty.');
   let parentAuthorId = null;
+  let rootId = null;
   if (parentId !== null && parentId !== undefined) {
     const parent = db.prepare('SELECT id, parent_id, author_id FROM posts WHERE id = ?').get(Number(parentId));
     if (!parent) throw new Error(`Parent post #${parentId} not found.`);
     parentAuthorId = parent.author_id;
-    parentId = parent.parent_id || parent.id;
+    parentId = parent.id;
+    rootId = getRootPostId(parent.id);
   } else {
     parentId = null;
   }
@@ -629,7 +651,7 @@ function createPost(authorId, content, parentId = null) {
       kind: 'reply',
       target_view: 'feed',
       target_id: `reply-${created.id}`,
-      target_extra: `post-${parentId}`,
+      target_extra: `post-${rootId || parentId}`,
       preview: clean,
     });
     notified.add(parentAuthorId);
@@ -640,7 +662,7 @@ function createPost(authorId, content, parentId = null) {
     'mention_post',
     'feed',
     parentId ? `reply-${created.id}` : `post-${created.id}`,
-    parentId ? `post-${parentId}` : '',
+    parentId ? `post-${rootId || parentId}` : '',
     notified
   );
   return created;
@@ -951,17 +973,23 @@ function getConsecutiveDmAiTurns(profileAId, profileBId) {
   return count;
 }
 
-function getConsecutivePostAiTurns(rootPostId) {
+function getConsecutivePostAiTurns(postId) {
+  const rootId = getRootPostId(postId);
   const rows = db
     .prepare(`
-      SELECT posts.id, p.kind
+      WITH RECURSIVE tree(id) AS (
+        SELECT id FROM posts WHERE id = ?
+        UNION ALL
+        SELECT p.id FROM posts p JOIN tree t ON p.parent_id = t.id
+      )
+      SELECT posts.id, pr.kind
       FROM posts
-      JOIN profiles p ON p.id = posts.author_id
-      WHERE posts.id = ? OR posts.parent_id = ?
+      JOIN tree ON posts.id = tree.id
+      JOIN profiles pr ON pr.id = posts.author_id
       ORDER BY posts.id DESC
       LIMIT 30
     `)
-    .all(Number(rootPostId), Number(rootPostId));
+    .all(Number(rootId));
   let count = 0;
   for (const r of rows) {
     if (r.kind === 'human') break;
