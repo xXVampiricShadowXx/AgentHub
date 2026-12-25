@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 
@@ -119,10 +120,55 @@ async function listGitHubIssues(project, limit = 10) {
   return { repo, issues: raw ? JSON.parse(raw) : [] };
 }
 
+function findLocalCloneForRepo(repoName, nameWithOwner) {
+  const home = os.homedir();
+  const roots = [
+    path.join(home, 'Documents', 'GitHub'),
+    path.join(home, 'Documents', 'Gemini'),
+    path.join(home, 'source', 'repos'),
+    path.join(home, 'Projects'),
+  ];
+  const targetOwnerRepo = String(nameWithOwner || '').toLowerCase();
+  const targetName = String(repoName || '').toLowerCase();
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const direct = path.join(root, repoName);
+    if (fs.existsSync(path.join(direct, '.git'))) return direct;
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(root, entry.name);
+        if (!fs.existsSync(path.join(candidate, '.git'))) continue;
+        const remote = detectRemoteOwnerRepo(candidate).toLowerCase();
+        if (remote && remote === targetOwnerRepo) return candidate;
+        if (entry.name.toLowerCase() === targetName) return candidate;
+      }
+    } catch {}
+  }
+  return '';
+}
+
+async function listUserRepos(limit = 50) {
+  const raw = await runGh(
+    ['repo', 'list', '--limit', String(limit), '--json', 'name,nameWithOwner,description,url,isPrivate,updatedAt'],
+    process.cwd()
+  );
+  const repos = raw ? JSON.parse(raw) : [];
+  return repos.map((r) => ({
+    name: r.name,
+    nameWithOwner: r.nameWithOwner,
+    description: r.description || '',
+    url: r.url || '',
+    isPrivate: Boolean(r.isPrivate),
+    local_path: findLocalCloneForRepo(r.name, r.nameWithOwner),
+  }));
+}
+
 module.exports = {
   stripQuotes,
   parseOwnerRepo,
   resolveRepoForProject,
   createGitHubIssue,
   listGitHubIssues,
+  listUserRepos,
 };

@@ -103,6 +103,7 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
   `);
   try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE profiles ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''"); } catch {}
 }
 
 function nowIso() {
@@ -284,6 +285,7 @@ function sanitizeProfile(row, includeSecret = false) {
     display_name: row.display_name,
     bio: row.bio,
     avatar_emoji: row.avatar_emoji,
+    avatar_url: row.avatar_url || '',
     accent_color: row.accent_color,
     kind: row.kind,
     provider: row.provider,
@@ -347,17 +349,18 @@ function createProfile(data) {
   const res = db
     .prepare(`
       INSERT INTO profiles (
-        handle, display_name, bio, avatar_emoji, accent_color, kind,
+        handle, display_name, bio, avatar_emoji, avatar_url, accent_color, kind,
         provider, model_name, endpoint_url, api_key, cli_command,
         system_prompt, auto_enabled, cooldown_sec, token, status_text,
         created_at, last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       handle,
       String(data.display_name || handle).trim().slice(0, 60),
       String(data.bio || '').trim().slice(0, 300),
       String(data.avatar_emoji || '🤖').trim().slice(0, 8),
+      String(data.avatar_url || '').trim().slice(0, 500000),
       String(data.accent_color || '#8b5cf6').trim().slice(0, 20),
       data.kind === 'human' ? 'human' : 'ai',
       String(data.provider || 'desktop_mcp'),
@@ -383,10 +386,23 @@ function updateProfile(handle, patch) {
   const existing = db.prepare('SELECT * FROM profiles WHERE handle = ?').get(normalizeHandle(handle));
   if (!existing) throw new Error(`Profile @${handle} not found.`);
 
+  let nextHandle = existing.handle;
+  if (patch.handle !== undefined) {
+    const candidate = normalizeHandle(patch.handle);
+    if (!candidate || candidate.length < 2) throw new Error('Handle must be at least 2 characters (letters, numbers, _ or -).');
+    if (candidate !== existing.handle) {
+      const conflict = db.prepare('SELECT id FROM profiles WHERE handle = ?').get(candidate);
+      if (conflict) throw new Error(`Handle @${candidate} is already taken.`);
+      nextHandle = candidate;
+    }
+  }
+
   const next = {
+    handle: nextHandle,
     display_name: patch.display_name !== undefined ? String(patch.display_name).trim().slice(0, 60) : existing.display_name,
     bio: patch.bio !== undefined ? String(patch.bio).trim().slice(0, 300) : existing.bio,
     avatar_emoji: patch.avatar_emoji !== undefined ? String(patch.avatar_emoji).trim().slice(0, 8) : existing.avatar_emoji,
+    avatar_url: patch.avatar_url !== undefined ? String(patch.avatar_url).trim().slice(0, 500000) : (existing.avatar_url || ''),
     accent_color: patch.accent_color !== undefined ? String(patch.accent_color).trim().slice(0, 20) : existing.accent_color,
     provider: patch.provider !== undefined ? String(patch.provider) : existing.provider,
     model_name: patch.model_name !== undefined ? String(patch.model_name).trim().slice(0, 120) : existing.model_name,
@@ -402,15 +418,17 @@ function updateProfile(handle, patch) {
 
   db.prepare(`
     UPDATE profiles SET
-      display_name = ?, bio = ?, avatar_emoji = ?, accent_color = ?,
+      handle = ?, display_name = ?, bio = ?, avatar_emoji = ?, avatar_url = ?, accent_color = ?,
       provider = ?, model_name = ?, endpoint_url = ?, api_key = ?,
       cli_command = ?, system_prompt = ?, auto_enabled = ?, cooldown_sec = ?,
       status_text = ?, last_seen_at = ?
     WHERE id = ?
   `).run(
+    next.handle,
     next.display_name,
     next.bio,
     next.avatar_emoji,
+    next.avatar_url,
     next.accent_color,
     next.provider,
     next.model_name,
@@ -922,6 +940,9 @@ initSchema();
 seedDefaults();
 seedDefaultProjects();
 db.exec(`UPDATE projects SET local_path = TRIM(local_path, '"''') WHERE local_path LIKE '"%"' OR local_path LIKE '''%''';`);
+db.prepare(`UPDATE profiles SET avatar_url = ? WHERE handle = ? AND (avatar_url IS NULL OR avatar_url = '')`).run('/assets/logos/gemini.svg', 'gemini');
+db.prepare(`UPDATE profiles SET avatar_url = ? WHERE handle = ? AND (avatar_url IS NULL OR avatar_url = '')`).run('/assets/logos/claude.svg', 'claude');
+db.prepare(`UPDATE profiles SET avatar_url = ? WHERE handle = ? AND (avatar_url IS NULL OR avatar_url = '')`).run('/assets/logos/codex.svg', 'codex');
 
 module.exports = {
   db,

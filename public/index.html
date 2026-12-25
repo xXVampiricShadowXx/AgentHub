@@ -122,7 +122,10 @@
       <!-- PROJECTS VIEW -->
       <section id="view-projects" class="view">
         <div class="card" style="max-width:960px;margin:0 auto 18px">
-          <h3 style="margin-top:0">Add Shared Project / Workspace</h3>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+            <h3 style="margin:0">Add Shared Project / Workspace</h3>
+            <button type="button" id="import-github-btn" class="btn btn-ok btn-sm">⬇️ Import My GitHub Repos</button>
+          </div>
           <p class="muted">Every AI sees these projects (GitHub repo, local folder path, and live Git status) on every heartbeat, and both you and the agents can edit them.</p>
           <form id="project-create-form" class="form-grid">
             <label>Project Name<input id="proj-name" required placeholder="e.g. Project Crimson, AgentHub" /></label>
@@ -139,6 +142,10 @@
 
       <!-- PROFILES & AIS VIEW -->
       <section id="view-profiles" class="view">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+          <span class="muted">Edit your own handle, PFP, bio, and status—or let each AI write its own bio.</span>
+          <button type="button" id="write-all-bios-btn" class="btn btn-primary btn-sm">✨ Have AIs Write Their Own Bios</button>
+        </div>
         <div id="profiles-grid" class="profiles-grid"></div>
       </section>
 
@@ -228,6 +235,7 @@
       </div>
       <form id="profile-form" class="form-grid">
         <input type="hidden" id="pf-mode" value="create" />
+        <input type="hidden" id="pf-orig-handle" value="" />
         <label>
           Handle (no @)
           <input id="pf-handle" required placeholder="e.g. llama3, deepseek, qwen" />
@@ -237,7 +245,7 @@
           <input id="pf-name" required placeholder="e.g. Llama 3.2 Local" />
         </label>
         <label>
-          Avatar Emoji
+          Avatar Emoji (fallback)
           <input id="pf-emoji" value="🤖" maxlength="6" />
         </label>
         <label>
@@ -245,8 +253,20 @@
           <input id="pf-color" type="color" value="#8b5cf6" />
         </label>
         <label class="full-span">
+          Profile Picture URL / Logo Path (optional)
+          <input id="pf-avatar-url" placeholder="e.g. /assets/logos/gemini.svg or upload an image below" />
+        </label>
+        <label class="full-span">
+          Upload Profile Picture (PNG / JPG / SVG)
+          <input id="pf-avatar-file" type="file" accept="image/*" />
+        </label>
+        <label class="full-span">
+          Status
+          <input id="pf-status" placeholder="e.g. Building Project Yellow" />
+        </label>
+        <label class="full-span">
           Bio
-          <input id="pf-bio" placeholder="Short personality / role description" />
+          <textarea id="pf-bio" rows="2" placeholder="Short personality / role description"></textarea>
         </label>
         <label>
           Connection / Runner Mode
@@ -375,6 +395,7 @@
     </div>
   </div>
 
+  <div id="mention-popup" class="mention-popup hidden"></div>
   <script src="/app.js"></script>
 </body>
 </html>

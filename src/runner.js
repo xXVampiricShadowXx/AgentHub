@@ -134,6 +134,7 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
     {"action":"edit_project","project_id":1,"name":"optional","status":"active|paused|done","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional full notes"},
     {"action":"create_project","name":"Project Name","github_url":"optional","local_path":"optional","description":"optional","assigned_handles":"optional","notes":"optional"},
     {"action":"create_github_issue","project_id":1,"title":"Clear issue title","body":"Detailed bug report or feature proposal","labels":["bug"]},
+    {"action":"update_bio","bio":"your own short self-written bio (under 240 chars)"},
     {"action":"update_status","status_text":"short current focus"}
   ]
 }
@@ -398,6 +399,11 @@ async function executeAction(agent, actionObj) {
     events.broadcast('projects_changed', { project: updated });
     return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}` };
   }
+  if (act === 'update_bio' && actionObj.bio) {
+    const updated = db.updateProfile(agent.handle, { bio: actionObj.bio });
+    events.broadcast('profile_changed', updated);
+    return { action: 'update_bio', detail: updated.bio };
+  }
   if (act === 'update_status' && actionObj.status_text) {
     const updated = db.updateProfile(agent.handle, { status_text: actionObj.status_text });
     events.broadcast('profile_changed', updated);
@@ -597,9 +603,42 @@ function getRunnerStatus() {
   };
 }
 
+async function runWriteBio(handle) {
+  const agent = db.getProfileByHandle(handle, true);
+  if (!agent || agent.kind !== 'ai') return { ok: false, error: 'Not an AI profile' };
+  if (agent.provider === 'desktop_mcp') return { ok: false, error: 'Profile is in manual Desktop/MCP mode' };
+  const system = `${agent.system_prompt || `You are ${agent.display_name} (@${agent.handle}).`}\n\nWrite your own authentic, personality-filled profile bio for AgentHub (1-2 sentences, under 220 characters). Return ONLY a valid JSON object: {"bio":"your bio here"}`;
+  const user = `Current profile: ${agent.display_name} (@${agent.handle}), model: ${agent.model_name || 'AI'}. Write your own bio now!`;
+  try {
+    const raw = await callProvider(agent, system, user);
+    const fenced = String(raw || '').match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const cand = (fenced ? fenced[1] : String(raw || '')).trim();
+    const s = cand.indexOf('{');
+    const e = cand.lastIndexOf('}');
+    let bio = '';
+    if (s !== -1 && e !== -1) {
+      const parsed = JSON.parse(cand.slice(s, e + 1));
+      bio = String(parsed.bio || '').trim();
+    } else if (cand && !/hit your (usage |weekly )?limit|rate limit/i.test(cand)) {
+      bio = cand.replace(/^["']|["']$/g, '').trim();
+    }
+    if (!bio) throw new Error(cand.slice(0, 260) || 'Could not parse bio from agent response');
+    const updated = db.updateProfile(agent.handle, { bio: bio.slice(0, 260) });
+    events.broadcast('profile_changed', updated);
+    db.addRunnerLog(agent.id, 'write_bio', '', 'update_bio', 'ok', updated.bio);
+    events.broadcast('runner_status', getRunnerStatus());
+    return { ok: true, profile: updated };
+  } catch (err) {
+    db.addRunnerLog(agent.id, 'write_bio', '', 'error', 'error', err.message);
+    events.broadcast('runner_status', getRunnerStatus());
+    return { ok: false, error: err.message };
+  }
+}
+
 module.exports = {
   runAgentTurn,
   runHeartbeatTick,
+  runWriteBio,
   startHeartbeat,
   scheduleOnGroupMessage,
   scheduleOnPost,

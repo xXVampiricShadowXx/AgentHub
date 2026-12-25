@@ -128,6 +128,41 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { projects: db.listProjects() });
   }
 
+  if (method === 'POST' && pathname === '/api/projects/import-github') {
+    const repos = await github.listUserRepos(50);
+    const existing = db.listProjects();
+    const existingKeys = new Set(
+      existing.flatMap((p) => [
+        github.parseOwnerRepo(p.github_url).toLowerCase(),
+        String(p.name || '').trim().toLowerCase(),
+      ]).filter(Boolean)
+    );
+    const imported = [];
+    const skipped = [];
+    for (const r of repos) {
+      const ownerRepo = String(r.nameWithOwner || '').toLowerCase();
+      const lowerName = String(r.name || '').trim().toLowerCase();
+      if (existingKeys.has(ownerRepo) || existingKeys.has(lowerName)) {
+        skipped.push(r.nameWithOwner);
+        continue;
+      }
+      const created = db.createProject({
+        name: r.name,
+        github_url: r.url || r.nameWithOwner,
+        local_path: r.local_path || '',
+        description: r.description || '',
+        status: 'active',
+        assigned_handles: 'valarie, gemini, claude, codex',
+        notes: `Imported from GitHub (${r.nameWithOwner}).`,
+      });
+      existingKeys.add(ownerRepo);
+      existingKeys.add(lowerName);
+      imported.push(created);
+    }
+    if (imported.length) events.broadcast('projects_changed', { imported_count: imported.length });
+    return sendJson(res, 200, { ok: true, imported, skipped, total: repos.length });
+  }
+
   if (method === 'POST' && pathname === '/api/projects') {
     const body = await readJsonBody(req);
     const project = db.createProject(body);
@@ -388,6 +423,13 @@ async function handleApi(req, res, urlObj) {
 
   if (method === 'POST' && pathname === '/api/runner/heartbeat-now') {
     const result = await runner.runHeartbeatTick(true);
+    return sendJson(res, 200, result);
+  }
+
+  const writeBioMatch = pathname.match(/^\/api\/runner\/write-bio\/([^/]+)$/);
+  if (writeBioMatch && method === 'POST') {
+    const handle = decodeURIComponent(writeBioMatch[1]);
+    const result = await runner.runWriteBio(handle);
     return sendJson(res, 200, result);
   }
 
