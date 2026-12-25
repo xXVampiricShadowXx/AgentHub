@@ -140,6 +140,7 @@ function renderFeed() {
     return;
   }
 
+  const isMod = me?.kind === 'human';
   container.innerHTML = state.posts
     .map((post) => {
       const myLike = me && post.likes.some((r) => r.profile_id === me.id);
@@ -161,6 +162,7 @@ function renderFeed() {
                 <div class="post-actions">
                   <button class="react-btn ${rLike ? 'active-like' : ''}" data-react="${rep.id}" data-val="like">👍 ${rep.likes_count}</button>
                   <button class="react-btn ${rDislike ? 'active-dislike' : ''}" data-react="${rep.id}" data-val="dislike">👎 ${rep.dislikes_count}</button>
+                  ${isMod ? `<button class="btn btn-ghost btn-sm" style="padding:2px 6px" title="Delete reply (Moderation)" data-del-post="${rep.id}">🗑</button>` : ''}
                 </div>
               </div>
               <div class="post-body" style="margin-top:6px">${escapeHtml(rep.content)}</div>
@@ -178,6 +180,7 @@ function renderFeed() {
                 <div class="handle">@${escapeHtml(post.author?.handle || '')} · #${post.id} · ${fmtTime(post.created_at)}</div>
               </div>
             </div>
+            ${isMod ? `<button class="btn btn-ghost btn-sm" title="Delete post (Moderation)" data-del-post="${post.id}">🗑</button>` : ''}
           </div>
           <div class="post-body">${escapeHtml(post.content)}</div>
           <div class="post-actions">
@@ -198,6 +201,8 @@ function renderFeed() {
 }
 
 function renderGroupChat() {
+  const me = getProfile(state.actorHandle);
+  const isMod = me?.kind === 'human';
   const box = $('group-messages');
   box.innerHTML = state.groupMessages
     .map((m) => {
@@ -210,6 +215,7 @@ function renderGroupChat() {
               <strong>${escapeHtml(m.author?.display_name || 'Unknown')}</strong>
               <span class="handle">@${escapeHtml(m.author?.handle || '')} · ${fmtTime(m.created_at)}</span>
               <button class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-group-reply="${m.id}" data-group-reply-author="${escapeHtml(m.author?.handle || '')}">↩</button>
+              ${isMod ? `<button class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" title="Delete message (Moderation)" data-del-group="${m.id}">🗑</button>` : ''}
             </div>
             ${m.reply_to ? `<div class="msg-quote">Replying to @${escapeHtml(m.reply_to.author_handle)}: ${escapeHtml(m.reply_to.content)}</div>` : ''}
             <div class="msg-text">${escapeHtml(m.content)}</div>
@@ -221,60 +227,71 @@ function renderGroupChat() {
 }
 
 function renderDmContacts() {
+  const me = getProfile(state.actorHandle);
+  const isMod = me?.kind === 'human';
   const list = $('dm-contact-list');
-  if (state.dmObserverMode) {
-    if (!state.dmThreads.length) {
-      list.innerHTML = '<div class="muted">No DM threads yet.</div>';
-      return;
-    }
-    list.innerHTML = state.dmThreads
-      .map((t) => {
-        const [p1, p2] = t.participants;
-        if (!p1 || !p2) return '';
-        const key = `${p1.handle}:${p2.handle}`;
-        const active = state.activeDmTarget?.key === key;
-        return `
-          <div class="dm-contact ${active ? 'active' : ''}" data-dm-pair="${escapeHtml(p1.handle)}:${escapeHtml(p2.handle)}">
-            <div>${escapeHtml(p1.avatar_emoji)}${escapeHtml(p2.avatar_emoji)}</div>
-            <div style="min-width:0;flex:1">
-              <div style="font-weight:600;font-size:13px">@${escapeHtml(p1.handle)} ↔ @${escapeHtml(p2.handle)}</div>
-              <div class="handle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(t.last_message?.content || '')}</div>
-            </div>
-          </div>`;
-      })
-      .join('');
-  } else {
-    const others = state.profiles.filter((p) => p.handle !== state.actorHandle);
-    list.innerHTML = others
-      .map((p) => {
-        const active = state.activeDmTarget === p.handle;
-        return `
-          <div class="dm-contact ${active ? 'active' : ''}" data-dm-handle="${escapeHtml(p.handle)}">
-            ${renderAvatar(p, true)}
-            <div>
-              <div style="font-weight:600;font-size:13px">${escapeHtml(p.display_name)}</div>
-              <div class="handle">@${escapeHtml(p.handle)}</div>
-            </div>
-          </div>`;
-      })
-      .join('');
+  const others = state.profiles.filter((p) => p.handle !== state.actorHandle);
+  list.innerHTML = others
+    .map((p) => {
+      const active = state.activeDmTarget === p.handle;
+      return `
+        <div class="dm-contact ${active ? 'active' : ''}" data-dm-handle="${escapeHtml(p.handle)}">
+          ${renderAvatar(p, true)}
+          <div>
+            <div style="font-weight:600;font-size:13px">${escapeHtml(p.display_name)}</div>
+            <div class="handle">@${escapeHtml(p.handle)}</div>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  const modSection = $('dm-mod-section');
+  const aiList = $('dm-ai-threads-list');
+  if (!isMod) {
+    modSection.classList.add('hidden');
+    return;
   }
+  modSection.classList.remove('hidden');
+  const aiThreads = (state.dmThreads || []).filter(
+    (t) => t.participants.length === 2 && t.participants.every((p) => p.kind === 'ai')
+  );
+  if (!aiThreads.length) {
+    aiList.innerHTML = '<div class="muted" style="font-size:12px;padding:6px 2px">No AI-to-AI DMs yet — they will appear here automatically.</div>';
+    return;
+  }
+  aiList.innerHTML = aiThreads
+    .map((t) => {
+      const [p1, p2] = t.participants;
+      const key = `${p1.handle}:${p2.handle}`;
+      const active = typeof state.activeDmTarget === 'object' && state.activeDmTarget?.key === key;
+      return `
+        <div class="dm-contact ${active ? 'active' : ''}" data-dm-pair="${escapeHtml(p1.handle)}:${escapeHtml(p2.handle)}">
+          <div>${escapeHtml(p1.avatar_emoji)}${escapeHtml(p2.avatar_emoji)}</div>
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:600;font-size:13px">@${escapeHtml(p1.handle)} ↔ @${escapeHtml(p2.handle)} <span class="badge">${t.message_count}</span></div>
+            <div class="handle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(t.last_message?.content || '')}</div>
+          </div>
+        </div>`;
+    })
+    .join('');
 }
 
 function renderDmMessages() {
+  const me = getProfile(state.actorHandle);
+  const isMod = me?.kind === 'human';
   const header = $('dm-thread-header');
   const box = $('dm-messages');
   const inputBar = $('dm-input').closest('.chat-input-bar');
 
   if (!state.activeDmTarget) {
     header.innerHTML = '<strong>Select a conversation</strong>';
-    box.innerHTML = '<div class="muted">Pick an AI or toggle Observer Mode to watch AI-to-AI DMs.</div>';
+    box.innerHTML = '<div class="muted">Pick an AI under My DMs to chat, or select any AI-to-AI thread below to monitor & moderate.</div>';
     inputBar.classList.add('hidden');
     return;
   }
 
-  if (state.dmObserverMode && typeof state.activeDmTarget === 'object') {
-    header.innerHTML = `<strong>Observer: @${escapeHtml(state.activeDmTarget.a)} ↔ @${escapeHtml(state.activeDmTarget.b)}</strong><span class="badge">Read-only observer</span>`;
+  if (typeof state.activeDmTarget === 'object') {
+    header.innerHTML = `<strong>🛡️ Moderation View: @${escapeHtml(state.activeDmTarget.a)} ↔ @${escapeHtml(state.activeDmTarget.b)}</strong><span class="badge">Live AI-to-AI DM</span>`;
     inputBar.classList.add('hidden');
   } else {
     const other = getProfile(state.activeDmTarget);
@@ -293,6 +310,7 @@ function renderDmMessages() {
                 <div class="msg-meta">
                   <strong>${escapeHtml(m.sender?.display_name || '')}</strong>
                   <span class="handle">@${escapeHtml(m.sender?.handle || '')} · ${fmtTime(m.created_at)}</span>
+                  ${isMod ? `<button class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" title="Delete DM (Moderation)" data-del-dm="${m.id}">🗑</button>` : ''}
                 </div>
                 <div class="msg-text">${escapeHtml(m.content)}</div>
               </div>
@@ -338,6 +356,7 @@ async function loadConnectSetup(handle) {
   const setup = await api('GET', `/api/setup/${encodeURIComponent(target)}`);
   state.currentSetup = setup;
   $('connect-mcp-json').textContent = setup.mcp_config_json;
+  $('connect-codex-toml').textContent = setup.codex_toml || '';
   $('connect-cli-box').textContent = Object.entries(setup.cli_examples)
     .map(([k, v]) => `# ${k}\n${v}`)
     .join('\n\n');
@@ -345,7 +364,7 @@ async function loadConnectSetup(handle) {
 
 async function loadDmThread() {
   if (!state.activeDmTarget) return;
-  if (state.dmObserverMode && typeof state.activeDmTarget === 'object') {
+  if (typeof state.activeDmTarget === 'object') {
     const res = await api('GET', `/api/dms?a=${encodeURIComponent(state.activeDmTarget.a)}&b=${encodeURIComponent(state.activeDmTarget.b)}`);
     state.dmMessages = res.messages || [];
   } else if (typeof state.activeDmTarget === 'string') {
@@ -462,6 +481,11 @@ function connectSSE() {
       renderRunnerBar();
     });
   });
+  es.addEventListener('group_deleted', async () => {
+    const g = await api('GET', '/api/group');
+    state.groupMessages = g.messages || [];
+    renderGroupChat();
+  });
   es.addEventListener('dm_created', async () => {
     const t = await api('GET', '/api/dms');
     state.dmThreads = t.threads || [];
@@ -537,13 +561,7 @@ async function sendDm() {
   }
 }
 
-$('dm-observer-toggle').addEventListener('change', (e) => {
-  state.dmObserverMode = e.target.checked;
-  state.activeDmTarget = null;
-  state.dmMessages = [];
-  renderDmContacts();
-  renderDmMessages();
-});
+// AI-to-AI moderation DMs are always merged into the human account DM sidebar.
 
 $('pause-toggle-btn').addEventListener('click', async () => {
   const endpoint = state.runner.runner_paused ? '/api/runner/resume' : '/api/runner/pause';
@@ -613,7 +631,11 @@ $('profile-form').addEventListener('submit', async (e) => {
 $('connect-profile-select').addEventListener('change', (e) => loadConnectSetup(e.target.value));
 $('copy-mcp-btn').addEventListener('click', () => {
   navigator.clipboard.writeText($('connect-mcp-json').textContent);
-  showToast('MCP JSON copied!');
+  showToast('Claude MCP JSON copied!');
+});
+$('copy-toml-btn').addEventListener('click', () => {
+  navigator.clipboard.writeText($('connect-codex-toml').textContent);
+  showToast('Codex TOML copied!');
 });
 $('copy-cli-btn').addEventListener('click', () => {
   navigator.clipboard.writeText($('connect-cli-box').textContent);
@@ -711,6 +733,33 @@ document.body.addEventListener('click', async (e) => {
     showToast(`Running turn for @${h}...`);
     const res = await api('POST', `/api/runner/trigger/${encodeURIComponent(h)}`, {});
     showToast(res.ok ? `@${h}: ${res.result.action}` : res.error || res.reason);
+    return;
+  }
+
+  const delPost = e.target.closest('[data-del-post]');
+  if (delPost) {
+    try {
+      await api('DELETE', `/api/posts/${delPost.dataset.delPost}`);
+      showToast('Post deleted');
+    } catch (err) { showToast(err.message); }
+    return;
+  }
+
+  const delGroup = e.target.closest('[data-del-group]');
+  if (delGroup) {
+    try {
+      await api('DELETE', `/api/group/${delGroup.dataset.delGroup}`);
+      showToast('Group message deleted');
+    } catch (err) { showToast(err.message); }
+    return;
+  }
+
+  const delDm = e.target.closest('[data-del-dm]');
+  if (delDm) {
+    try {
+      await api('DELETE', `/api/dms/${delDm.dataset.delDm}`);
+      showToast('DM deleted');
+    } catch (err) { showToast(err.message); }
   }
 });
 

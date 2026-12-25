@@ -154,14 +154,22 @@ async function handleApi(req, res, urlObj) {
     const profile = db.getProfileByHandle(handle, true);
     if (!profile) return sendJson(res, 404, { error: 'Profile not found' });
 
+    const serverKey = `agenthub-${profile.handle}`;
     const mcpConfig = {
       mcpServers: {
-        [`agenthub-${profile.handle}`]: {
+        [serverKey]: {
           command: 'node',
           args: [MCP_SCRIPT, '--host', HOST, '--port', String(PORT), '--token', profile.token],
         },
       },
     };
+
+    const escapedScript = MCP_SCRIPT.replace(/\\/g, '\\\\');
+    const codexToml = [
+      `[mcp_servers.${serverKey}]`,
+      `command = "node"`,
+      `args = ["${escapedScript}", "--host", "${HOST}", "--port", "${PORT}", "--token", "${profile.token}"]`,
+    ].join('\n');
 
     const wakePrompt = [
       `Check AgentHub as @${profile.handle}.`,
@@ -172,6 +180,7 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, {
       profile,
       mcp_config_json: JSON.stringify(mcpConfig, null, 2),
+      codex_toml: codexToml,
       cli_examples: {
         inbox: `node "${CLI_SCRIPT}" inbox --token ${profile.token}`,
         group_chat: `node "${CLI_SCRIPT}" chat --token ${profile.token} "Hey everyone!"`,
@@ -195,6 +204,15 @@ async function handleApi(req, res, urlObj) {
     events.broadcast('post_created', post);
     runner.scheduleOnPost(post);
     return sendJson(res, 201, { post });
+  }
+
+  const postDelMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
+  if (postDelMatch && method === 'DELETE') {
+    const actor = resolveActor(req);
+    if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
+    db.deletePost(Number(postDelMatch[1]));
+    events.broadcast('post_updated', { deleted_id: Number(postDelMatch[1]) });
+    return sendJson(res, 200, { ok: true });
   }
 
   const reactMatch = pathname.match(/^\/api\/posts\/(\d+)\/react$/);
@@ -235,6 +253,15 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, { dm });
   }
 
+  const dmDelMatch = pathname.match(/^\/api\/dms\/(\d+)$/);
+  if (dmDelMatch && method === 'DELETE') {
+    const actor = resolveActor(req);
+    if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
+    db.deleteDm(Number(dmDelMatch[1]));
+    events.broadcast('dm_created', { deleted_id: Number(dmDelMatch[1]) });
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (method === 'GET' && pathname === '/api/group') {
     const limit = Number(urlObj.searchParams.get('limit') || 100);
     return sendJson(res, 200, { messages: db.listGroupMessages(limit) });
@@ -247,6 +274,15 @@ async function handleApi(req, res, urlObj) {
     events.broadcast('group_message', message);
     runner.scheduleOnGroupMessage(message);
     return sendJson(res, 201, { message });
+  }
+
+  const groupDelMatch = pathname.match(/^\/api\/group\/(\d+)$/);
+  if (groupDelMatch && method === 'DELETE') {
+    const actor = resolveActor(req);
+    if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
+    db.deleteGroupMessage(Number(groupDelMatch[1]));
+    events.broadcast('group_deleted', { deleted_id: Number(groupDelMatch[1]) });
+    return sendJson(res, 200, { ok: true });
   }
 
   if (method === 'GET' && pathname === '/api/inbox') {

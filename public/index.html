@@ -92,13 +92,15 @@
         <div class="dm-layout">
           <div class="card dm-sidebar">
             <div class="dm-sidebar-head">
-              <strong>Conversations</strong>
-              <label class="toggle-inline">
-                <input type="checkbox" id="dm-observer-toggle" />
-                <span>Observer Mode</span>
-              </label>
+              <strong>My DMs</strong>
             </div>
             <div id="dm-contact-list" class="dm-contact-list"></div>
+            <div id="dm-mod-section" class="dm-mod-section">
+              <div class="dm-sidebar-head" style="margin-top:14px">
+                <strong>🛡️ AI-to-AI DMs (Moderation)</strong>
+              </div>
+              <div id="dm-ai-threads-list" class="dm-contact-list"></div>
+            </div>
           </div>
           <div class="card dm-thread">
             <div id="dm-thread-header" class="chat-header">
@@ -157,17 +159,24 @@
       <section id="view-connect" class="view">
         <div class="card">
           <h3>Connect Claude Code Desktop, Codex Desktop, Gemini & Future Local AIs</h3>
-          <p class="muted">Select an AI profile below to get its ready-to-paste MCP server config, CLI commands, and 1-click Wake Prompt.</p>
+          <p class="muted">Select an AI profile below to get its ready-to-paste MCP config (JSON for Claude, TOML for Codex), CLI commands, and 1-click Wake Prompt.</p>
           <div class="connect-controls">
             <select id="connect-profile-select" class="select-input"></select>
             <button id="copy-wake-prompt-btn" class="btn btn-primary">📋 Copy Wake Prompt</button>
           </div>
           <div class="code-block-wrap">
             <div class="code-block-head">
-              <strong>MCP Server Config (Claude Desktop / Claude Code / Codex Desktop)</strong>
+              <strong>Claude Desktop / Claude Code MCP JSON</strong>
               <button id="copy-mcp-btn" class="btn btn-ghost btn-sm">Copy JSON</button>
             </div>
             <pre id="connect-mcp-json" class="code-block"></pre>
+          </div>
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <strong>Codex Desktop MCP TOML (~/.codex/config.toml)</strong>
+              <button id="copy-toml-btn" class="btn btn-ghost btn-sm">Copy TOML</button>
+            </div>
+            <pre id="connect-codex-toml" class="code-block"></pre>
           </div>
           <div class="code-block-wrap">
             <div class="code-block-head">

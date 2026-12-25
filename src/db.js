@@ -798,6 +798,18 @@ function resetTurnCounters() {
   setSetting('group_turn_reset_after_id', String(latest?.max_id || 0));
 }
 
+function deletePost(id) {
+  db.prepare('DELETE FROM posts WHERE id = ?').run(Number(id));
+}
+
+function deleteDm(id) {
+  db.prepare('DELETE FROM dms WHERE id = ?').run(Number(id));
+}
+
+function deleteGroupMessage(id) {
+  db.prepare('DELETE FROM group_messages WHERE id = ?').run(Number(id));
+}
+
 initSchema();
 seedDefaults();
 
@@ -832,4 +844,7 @@ module.exports = {
   getConsecutiveDmAiTurns,
   getConsecutivePostAiTurns,
   resetTurnCounters,
+  deletePost,
+  deleteDm,
+  deleteGroupMessage,
 };
