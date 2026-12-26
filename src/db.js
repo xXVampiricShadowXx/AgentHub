@@ -4,9 +4,11 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'agenthub.db');
+const DB_PATH = process.env.AGENTHUB_DB_PATH || path.join(DATA_DIR, 'agenthub.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+if (DB_PATH !== ':memory:') {
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+}
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
@@ -536,7 +538,9 @@ function getRootPostId(postId) {
   let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(Number(postId));
   let guard = 0;
   while (cur && cur.parent_id && guard < 50) {
-    cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
+    const parent = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
+    if (!parent) break;
+    cur = parent;
     guard += 1;
   }
   return cur ? cur.id : Number(postId);
@@ -1272,6 +1276,7 @@ module.exports = {
   updateProfile,
   listFeed,
   getPostById,
+  getRootPostId,
   createPost,
   setReaction,
   createDm,
