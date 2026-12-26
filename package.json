@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.js",
     "mcp": "node src/mcp-server.js",
-    "cli": "node src/cli.js"
+    "cli": "node src/cli.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=24.0.0"

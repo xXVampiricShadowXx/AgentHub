@@ -16,6 +16,255 @@ function slugify(text) {
     .slice(0, 36) || 'task';
 }
 
+function buildCodexExecArgs(outFile) {
+  const args = [
+    'exec',
+    '--skip-git-repo-check',
+    '--sandbox',
+    'workspace-write',
+    '-c',
+    'approval_policy="never"',
+  ];
+  if (outFile) {
+    args.push('-o', outFile);
+  }
+  args.push('-');
+  return args;
+}
+
+function buildBaseBranchName(agentHandle, job = {}) {
+  const handle = String(agentHandle || job.agent_handle || 'agent').trim();
+  const issuePart = job.issue_number ? `issue-${job.issue_number}` : `job-${job.id}`;
+  return `agent/${handle}/${issuePart}-${slugify(job.title)}`;
+}
+
+function parseLsRemoteHeads(output) {
+  const branches = [];
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    const ref = parts[1] || '';
+    if (ref.startsWith('refs/heads/')) {
+      branches.push(ref.slice('refs/heads/'.length));
+    }
+  }
+  return branches;
+}
+
+function listExistingBranches(repoPath, options = {}) {
+  const execGit = options.runGit || runGit;
+  const existing = new Set();
+
+  try {
+    const localAndTracking = execGit(
+      ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/origin'],
+      repoPath,
+      15000
+    );
+    for (const line of String(localAndTracking || '').split(/\r?\n/)) {
+      const ref = line.trim();
+      if (!ref) continue;
+      if (ref.startsWith('refs/heads/')) {
+        existing.add(ref.slice('refs/heads/'.length));
+      } else if (ref.startsWith('refs/remotes/origin/')) {
+        const name = ref.slice('refs/remotes/origin/'.length);
+        if (name && name !== 'HEAD') existing.add(name);
+      }
+    }
+  } catch {}
+
+  if (options.checkRemote !== false) {
+    try {
+      const lsArgs = ['ls-remote', '--heads', 'origin'];
+      if (options.baseName) {
+        lsArgs.push(`refs/heads/${options.baseName}`, `refs/heads/${options.baseName}-*`);
+      }
+      const remoteOut = execGit(lsArgs, repoPath, 10000);
+      for (const branch of parseLsRemoteHeads(remoteOut)) {
+        existing.add(branch);
+      }
+    } catch {}
+  }
+
+  return existing;
+}
+
+function selectUniqueBranchName(baseName, existingBranches, options = {}) {
+  const cleanBase = String(baseName || '').trim();
+  if (!cleanBase) throw new Error('Base branch name is required.');
+
+  const existingLower = new Set(
+    Array.from(existingBranches || [], (b) => String(b || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const hasBranch = (candidate) => existingLower.has(candidate.toLowerCase());
+
+  if (!hasBranch(cleanBase)) return cleanBase;
+
+  const rawJobId = options.jobId ?? options.job_id;
+  const jobId = rawJobId !== undefined && rawJobId !== null ? String(rawJobId).trim() : '';
+  const alreadyHasJobTag =
+    Boolean(jobId) && (cleanBase.endsWith(`-job-${jobId}`) || cleanBase.includes(`/job-${jobId}-`));
+
+  if (jobId && !alreadyHasJobTag) {
+    const jobCandidate = `${cleanBase}-job-${jobId}`;
+    if (!hasBranch(jobCandidate)) return jobCandidate;
+    for (let i = 2; i <= 1000; i += 1) {
+      const candidate = `${jobCandidate}-${i}`;
+      if (!hasBranch(candidate)) return candidate;
+    }
+  } else {
+    for (let i = 2; i <= 1000; i += 1) {
+      const candidate = `${cleanBase}-${i}`;
+      if (!hasBranch(candidate)) return candidate;
+    }
+  }
+
+  return `${cleanBase}-${Date.now()}`;
+}
+
+function pickUniqueBranchName(repoPath, baseName, options = {}) {
+  const existing = listExistingBranches(repoPath, {
+    baseName,
+    checkRemote: options.checkRemote,
+    runGit: options.runGit,
+  });
+  return selectUniqueBranchName(baseName, existing, options);
+}
+
+function localBranchExists(repoPath, branchName, execGit = runGit) {
+  if (!branchName || String(branchName).startsWith('-')) return false;
+  try {
+    execGit(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoPath, 10000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function remoteBranchExists(repoPath, branchName, options = {}) {
+  if (!branchName || String(branchName).startsWith('-')) return false;
+  const execGit = options.runGit || runGit;
+  try {
+    execGit(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branchName}`], repoPath, 10000);
+    return true;
+  } catch {}
+
+  if (options.checkRemote !== false) {
+    try {
+      const out = execGit(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], repoPath, 10000);
+      if (parseLsRemoteHeads(out).some((b) => b.toLowerCase() === branchName.toLowerCase())) {
+        return true;
+      }
+    } catch {}
+  }
+
+  return false;
+}
+
+function countCommitsAhead(repoPath, baseRef, targetRef, execGit = runGit) {
+  if (!baseRef || !targetRef) return null;
+  try {
+    const raw = execGit(['rev-list', '--count', `${baseRef}..${targetRef}`], repoPath, 10000);
+    if (!/^\d+$/.test(raw)) return null;
+    return Number(raw);
+  } catch {
+    return null;
+  }
+}
+
+function removeWorktree(repoPath, worktreePath, execGit = runGit) {
+  if (!worktreePath) return;
+  try {
+    execGit(['worktree', 'remove', '--force', worktreePath], repoPath, 15000);
+  } catch {
+    try { fs.rmSync(worktreePath, { recursive: true, force: true }); } catch {}
+    try { execGit(['worktree', 'prune'], repoPath, 15000); } catch {}
+  }
+}
+
+function cleanupFailedBranch({
+  repoPath,
+  branchName,
+  baseRef,
+  wasPushed = false,
+  branchCreated = true,
+  checkRemote = true,
+  runGit: execGit = runGit,
+}) {
+  if (!branchCreated) {
+    return { deleted: false, reason: 'branch_not_created' };
+  }
+  if (!repoPath || !branchName || !baseRef || String(branchName).startsWith('-')) {
+    return { deleted: false, reason: 'missing_arguments' };
+  }
+  if (wasPushed) {
+    return { deleted: false, reason: 'branch_pushed' };
+  }
+  if (!localBranchExists(repoPath, branchName, execGit)) {
+    return { deleted: false, reason: 'branch_not_found' };
+  }
+  if (remoteBranchExists(repoPath, branchName, { checkRemote, runGit: execGit })) {
+    return { deleted: false, reason: 'branch_exists_on_origin' };
+  }
+
+  try {
+    const currentRef = execGit(['symbolic-ref', '--quiet', 'HEAD'], repoPath, 10000);
+    if (currentRef === `refs/heads/${branchName}`) {
+      return { deleted: false, reason: 'branch_checked_out' };
+    }
+  } catch {}
+
+  const aheadCount = countCommitsAhead(repoPath, baseRef, `refs/heads/${branchName}`, execGit);
+  if (aheadCount === null) {
+    return { deleted: false, reason: 'ahead_check_failed' };
+  }
+  if (aheadCount > 0) {
+    return { deleted: false, reason: 'branch_has_commits', aheadCount };
+  }
+
+  try {
+    execGit(['branch', '-d', branchName], repoPath, 10000);
+    return { deleted: true, reason: 'deleted_empty_unpushed_branch', aheadCount: 0 };
+  } catch {
+    try {
+      execGit(['branch', '-D', branchName], repoPath, 10000);
+      return { deleted: true, reason: 'deleted_empty_unpushed_branch', aheadCount: 0 };
+    } catch (err) {
+      return { deleted: false, reason: 'delete_failed', error: err.message };
+    }
+  }
+}
+
+function cleanupWorktreeAndBranch({
+  repoPath,
+  worktreePath,
+  branchName,
+  baseRef,
+  worktreeCreated = false,
+  branchCreated = false,
+  wasPushed = false,
+  jobSucceeded = false,
+  checkRemote = true,
+  runGit: execGit = runGit,
+}) {
+  if (worktreeCreated && worktreePath) {
+    removeWorktree(repoPath, worktreePath, execGit);
+  }
+  if (jobSucceeded) {
+    return { deleted: false, reason: 'job_succeeded' };
+  }
+  return cleanupFailedBranch({
+    repoPath,
+    branchName,
+    baseRef,
+    wasPushed,
+    branchCreated,
+    checkRemote,
+    runGit: execGit,
+  });
+}
+
 function runGit(args, cwd, timeoutMs = 30000) {
   return execFileSync('git', args, {
     cwd,
@@ -135,7 +384,7 @@ async function runCodingCli(agent, promptText, worktreePath) {
     try {
       const res = await runSpawnCwd(
         'codex',
-        ['exec', '--full-auto', '--skip-git-repo-check', '-o', outFile, '-'],
+        buildCodexExecArgs(outFile),
         { cwd: worktreePath, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
       );
       if (fs.existsSync(outFile)) {
@@ -221,25 +470,40 @@ async function executeJob(job) {
   const repoPath = github.stripQuotes(project.local_path);
   const repo = github.resolveRepoForProject(project);
 
-  const issuePart = job.issue_number ? `issue-${job.issue_number}` : `job-${job.id}`;
-  const branchName = `agent/${agent.handle}/${issuePart}-${slugify(job.title)}`;
+  const baseBranchName = buildBaseBranchName(agent.handle, job);
   const worktreesRoot = path.join(os.tmpdir(), 'agenthub-worktrees');
   fs.mkdirSync(worktreesRoot, { recursive: true });
   const worktreePath = path.join(worktreesRoot, `job-${job.id}-${Date.now()}`);
 
-  const baseBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath) || 'main';
+  let baseBranch = 'main';
+  let baseRef = '';
+  let branchName = baseBranchName;
   let worktreeCreated = false;
+  let branchCreated = false;
+  let branchPushed = false;
+  let jobSucceeded = false;
 
   db.updateCodingJob(job.id, {
     status: 'running',
     branch_name: branchName,
     worktree_path: worktreePath,
     started_at: new Date().toISOString(),
-    log_summary: `Creating isolated git worktree on branch ${branchName}...`,
+    log_summary: `Preparing isolated git worktree...`,
   });
   events.broadcast('coding_jobs_changed', { job_id: job.id });
 
   try {
+    const detectedBase = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath);
+    baseBranch = detectedBase && detectedBase !== 'HEAD' ? detectedBase : 'main';
+    baseRef = runGit(['rev-parse', 'HEAD'], repoPath);
+    branchName = pickUniqueBranchName(repoPath, baseBranchName, { jobId: job.id });
+
+    db.updateCodingJob(job.id, {
+      branch_name: branchName,
+      log_summary: `Creating isolated git worktree on branch ${branchName}...`,
+    });
+    events.broadcast('coding_jobs_changed', { job_id: job.id });
+
     // Optionally read GitHub issue details if issue_number is provided
     let issueContext = '';
     if (job.issue_number) {
@@ -252,8 +516,9 @@ async function executeJob(job) {
       } catch {}
     }
 
-    runGit(['worktree', 'add', '-b', branchName, worktreePath, 'HEAD'], repoPath);
+    runGit(['worktree', 'add', '-b', branchName, worktreePath, baseRef], repoPath);
     worktreeCreated = true;
+    branchCreated = true;
 
     db.updateCodingJob(job.id, {
       log_summary: `Running @${agent.handle} inside isolated worktree (${branchName})...`,
@@ -289,7 +554,10 @@ async function executeJob(job) {
       runGit(['commit', '-m', commitMsg], worktreePath);
     }
 
-    const aheadCount = Number(runGit(['rev-list', '--count', `${baseBranch}..HEAD`], worktreePath) || '0');
+    const aheadCount = countCommitsAhead(worktreePath, baseRef, 'HEAD');
+    if (aheadCount === null) {
+      throw new Error(`Failed to determine commits ahead of ${baseBranch} on branch ${branchName}.`);
+    }
     if (aheadCount === 0) {
       throw new Error(`@${agent.handle} finished without making any code changes. Output: ${summaryText.slice(0, 260)}`);
     }
@@ -300,6 +568,7 @@ async function executeJob(job) {
     events.broadcast('coding_jobs_changed', { job_id: job.id });
 
     runGit(['push', '-u', 'origin', branchName], worktreePath, 60000);
+    branchPushed = true;
 
     const prBody = [
       `## Summary`,
@@ -317,6 +586,7 @@ async function executeJob(job) {
       worktreePath,
       30000
     );
+    jobSucceeded = true;
 
     const finishedJob = db.updateCodingJob(job.id, {
       status: 'pr_opened',
@@ -356,13 +626,16 @@ async function executeJob(job) {
     db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'coding_error', 'error', err.message);
     events.broadcast('coding_jobs_changed', { job: failedJob });
   } finally {
-    if (worktreeCreated) {
-      try {
-        runGit(['worktree', 'remove', '--force', worktreePath], repoPath, 15000);
-      } catch {
-        try { fs.rmSync(worktreePath, { recursive: true, force: true }); } catch {}
-      }
-    }
+    cleanupWorktreeAndBranch({
+      repoPath,
+      worktreePath,
+      branchName,
+      baseRef,
+      worktreeCreated,
+      branchCreated,
+      wasPushed: branchPushed,
+      jobSucceeded,
+    });
   }
 }
 
@@ -383,4 +656,15 @@ async function processQueue() {
 module.exports = {
   enqueueCodingJob,
   processQueue,
+  slugify,
+  buildCodexExecArgs,
+  buildBaseBranchName,
+  parseLsRemoteHeads,
+  listExistingBranches,
+  selectUniqueBranchName,
+  pickUniqueBranchName,
+  countCommitsAhead,
+  removeWorktree,
+  cleanupFailedBranch,
+  cleanupWorktreeAndBranch,
 };
