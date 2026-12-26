@@ -87,6 +87,130 @@ test('buildCodexExecArgs handles omitted output file cleanly', () => {
   ]);
 });
 
+function prBody(cliResult, issueNumber = 8) {
+  return coder.buildPullRequestBody({
+    job: { id: 3, title: 'Fix retry branch collisions', issue_number: issueNumber },
+    agentHandle: 'gemini',
+    branchName: 'agent/gemini/retry',
+    cliResult,
+  });
+}
+
+test('PR #11: the issue reference is a paragraph, separate from the rule and attribution', () => {
+  const finalMessage = JSON.stringify({
+    summary: 'Retry failed jobs safely.\r\n\r\nExisting branches are preserved.',
+    changes: ['Pick a new branch on collision.', 'Keep branches with commits.'],
+    verification: ['`node --test` passed.', 'Checked retry behavior.'],
+  });
+  const body = prBody({ finalMessage, stdout: 'AGENTHUB_PR: {"summary":"Ignore stdout"}' });
+  assert.equal(body, `## Summary
+
+Retry failed jobs safely.
+
+Existing branches are preserved.
+
+## Changes
+
+- Pick a new branch on collision.
+- Keep branches with commits.
+
+## Verification
+
+- \`node --test\` passed.
+- Checked retry behavior.
+
+Closes #8
+
+---
+
+_Automated PR opened by **@gemini** via AgentHub (Job #3, branch \`agent/gemini/retry\`). Auto-merge is disabled — awaiting review._`);
+  assert.equal(prBody({ finalMessage }, null), body.replace('Closes #8\n\n', ''));
+});
+
+test('PR #9: extract a complete report from long output without cutting prose, code or links', () => {
+  const report = {
+    summary: 'Resolve notifications with `resolveFeedNotificationTarget`.',
+    changes: [
+      'Updated [server.js](file:///C:/Users/Test/AppData/Local/Temp/agenthub-worktrees/job-2-123/src/server.js).',
+      'Preserve [the guide](docs/notifications.md) and [external links](https://example.org/users/help_(new)).',
+      'Keep complete sentences. '.repeat(55).trim(),
+    ],
+    verification: ['`node --test` passed (4 tests).'],
+  };
+  const stdout = [
+    'OpenAI Codex\nexec\n'.repeat(500),
+    '\x1b[32mAGENTHUB_PR: ' + JSON.stringify(report) + '\x1b[0m',
+    'tokens used\n12800',
+  ].join('\r\n');
+  const body = prBody({ stdout }, 3);
+  assert.ok(body.startsWith('## Summary\n\n' + report.summary + '\n\n'));
+  assert.ok(body.includes('- Updated server.js.'));
+  assert.ok(body.includes(report.changes[1]));
+  assert.ok(body.includes(report.changes[2]));
+  assert.ok(body.includes(report.verification[0]));
+  assert.doesNotMatch(body, /Codex|exec|tokens used|\x1b|file:|Users|agenthub-worktrees/);
+});
+
+test('PR #14: discard broken link fragments and local paths, keeping safe details', () => {
+  const finalMessage = JSON.stringify({
+    summary: ':/Users/Dev/Temp/agenthub-worktrees/job-4-123/public/group-chat-sync.js) and more',
+    changes: [
+      'Loaded [index.html](file:///C:/Users/Dev/Temp/agenthub-worktrees/job-4-123/public/index.html).',
+      'Updated [app.js](C:\\Users\\Dev User\\work\\public\\app.js) to sync `GET /api/group`.',
+      'See [the tests](file:///C:/Users/Dev/unfinished',
+      'See [the guide](https://example.org/unfinished_(v2)',
+      'Worktree: D:\\src\\private\\project',
+      'Saved under /tmp/agenthub-worktrees/job-4-123.',
+    ],
+    verification: ['Ran `node --test` (11/11 passed).', 'Log at C:/Users/Dev/log.txt'],
+  });
+  const body = prBody({ finalMessage }, 13);
+  assert.match(body, /^## Summary\n\nFix retry branch collisions\n\n/);
+  assert.ok(body.includes('Loaded index.html.'));
+  assert.ok(body.includes('Updated app.js to sync `GET /api/group`.'));
+  assert.ok(body.includes('Ran `node --test` (11/11 passed).\n\nCloses #13\n\n---\n\n'));
+  assert.doesNotMatch(body, /\]\(|unfinished|file:|Users|[CD]:|private|\/tmp|agenthub-worktrees/);
+});
+
+test('empty, invalid or noisy CLI output falls back without inventing changes or verification', () => {
+  for (const stdout of [
+    '', '   ', 'exec\ndiff --git a/x b/x\ntokens used\n1245', 'AGENTHUB_PR: {', 'AGENTHUB_PR: null',
+    '{"summary":"Unrelated CLI output"}',
+    'AGENTHUB_PR: {"summary":"  ","changes":[],"verification":null}',
+  ]) {
+    const body = prBody({ stdout });
+    assert.match(body, /^## Summary\n\nFix retry branch collisions\n\n## Changes\n\n/);
+    assert.match(body, /## Verification\n\n- No verification results were reported\.\n\nCloses #8\n\n---/);
+    assert.doesNotMatch(body, /exec|diff --git|tokens used|AGENTHUB_PR|Unrelated|passed|null|undefined/);
+  }
+});
+
+test('discard oversized items and malformed Markdown without clipping neighboring items', () => {
+  const finalMessage = 'AGENTHUB_PR: ' + JSON.stringify({
+    summary: 'Target` (updating `setReaction` and other methods).',
+    changes: [
+      'See [the guide](https://example.org/' + 'a'.repeat(40000) + ').',
+      'Updated [a broken label',
+      'Changed file: `src/coder.js`.',
+    ],
+    verification: ['OpenAI Codex v1', 'Logs: \\\\server\\share\\logs', '`npm test` failed.'],
+  });
+  const body = prBody({ finalMessage });
+  assert.match(body, /## Changes\n\n- Changed file: `src\/coder\.js`\.\n\n## Verification\n\n- `npm test` failed\./);
+  assert.doesNotMatch(body, /Target|broken|example\.org|OpenAI|server/);
+});
+
+test('large reports stop at whole bullets and leave room for verification and the issue', () => {
+  const item = 'See [the complete guide](https://example.org/' + 'a'.repeat(1500) + ').';
+  const finalMessage = JSON.stringify({
+    changes: Array(30).fill(item),
+    verification: ['Integration tests were not run.'],
+  });
+  const body = prBody({ finalMessage });
+  assert.ok(body.includes(('- ' + item + '\n').repeat(3) + '- Additional details omitted for length.\n\n'));
+  assert.ok(body.includes('- Integration tests were not run.\n\nCloses #8\n\n---'));
+});
+
 test('buildBaseBranchName formats issue and non-issue jobs consistently', () => {
   assert.equal(
     coder.buildBaseBranchName('codex', { id: 1, issue_number: 8, title: 'Fix Codex CLI flags' }),

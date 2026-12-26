@@ -1,3 +1,4 @@
+const { stripVTControlCharacters } = require('node:util');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -30,6 +31,72 @@ function buildCodexExecArgs(outFile) {
   }
   args.push('-');
   return args;
+}
+
+const PR_REPORT_PREFIX = 'AGENTHUB_PR:';
+
+function readPrReport({ finalMessage, stdout } = {}) {
+  // Codex has a dedicated last-message file. In a CLI transcript, accept only a marked report.
+  const final = finalMessage?.trim();
+  const output = stripVTControlCharacters(final || stdout || '');
+  const line = output.split(/\r?\n/).findLast((s) => s.trimStart().startsWith(PR_REPORT_PREFIX));
+  if (!final && !line) return {};
+  try {
+    return JSON.parse(line ? line.trimStart().slice(PR_REPORT_PREFIX.length) : output) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+const LOCAL_LINK = /!?\[([^\]\n]+)\]\(\s*<?(?:file:|vscode:|[a-z]:[\\/]|~?[\\/])(?:[^()\n]|\([^()\n]*\))*\)/gi;
+const LOCAL_PATH = /\b(?:file|vscode|[a-z]):[\\/]|\\\\|(?:~|\$HOME|agenthub-worktrees)[\\/]/i;
+const UNIX_PATH = /(?:^|[\s`"'(<:=])\/(?:users|home|tmp|private|var|mnt|opt|root|etc|workspaces?)\//i;
+const BROKEN_LINK = /\[[^\]\n]*$|\]\((?:[^()\n]|\([^()\n]*\))*$/m;
+const NON_REPORT_LINE = /^\s*(?:#{1,6} |---|```|\*{3} |Closes #|OpenAI Codex |tokens used|diff --git |workdir:)|\0/im;
+
+function cleanPrText(value) {
+  // Bound individual items before parsing. Never clip a sentence or Markdown link.
+  if (typeof value !== 'string' || value.length > 2000) return '';
+  const text = stripVTControlCharacters(value).replace(/\r\n?/g, '\n').trim()
+    .replace(LOCAL_LINK, '$1');
+  if (LOCAL_PATH.test(text) || UNIX_PATH.test(text) || NON_REPORT_LINE.test(text)) return '';
+  if (BROKEN_LINK.test(text) || (text.match(/`/g) || []).length % 2) return '';
+  return text;
+}
+
+function prBullets(items, fallback) {
+  const bullets = [];
+  let length = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    const text = cleanPrText(item);
+    if (!text) continue;
+    // Leave room for the remaining sections and arguments to gh on Windows.
+    length += text.length + 3;
+    if (length > 5000) {
+      bullets.push('- Additional details omitted for length.');
+      break;
+    }
+    bullets.push(`- ${text}`);
+  }
+  return bullets.join('\n') || `- ${fallback}`;
+}
+
+function buildPullRequestBody({ job, agentHandle, branchName, cliResult }) {
+  const report = readPrReport(cliResult);
+  const sections = [
+    '## Summary',
+    cleanPrText(report.summary) || cleanPrText(job.title) || 'No summary was provided.',
+    '## Changes',
+    prBullets(report.changes, 'See the Files changed tab for details.'),
+    '## Verification',
+    prBullets(report.verification, 'No verification results were reported.'),
+  ];
+  if (job.issue_number) sections.push(`Closes #${job.issue_number}`);
+  sections.push(
+    '---',
+    `_Automated PR opened by **@${agentHandle}** via AgentHub (Job #${job.id}, branch \`${branchName}\`). Auto-merge is disabled — awaiting review._`
+  );
+  return sections.join('\n\n');
 }
 
 function buildBaseBranchName(agentHandle, job = {}) {
@@ -399,8 +466,7 @@ async function runCodingCli(agent, promptText, worktreePath) {
         { cwd: worktreePath, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
       );
       if (fs.existsSync(outFile)) {
-        const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
-        if (finalMsg) res.stdout = finalMsg;
+        res.finalMessage = fs.readFileSync(outFile, 'utf8').trim();
       }
       return res;
     } finally {
@@ -549,11 +615,14 @@ async function executeJob(job) {
       `2. If your CLI supports spawning subagents (for parallel codebase exploration, code review, or test verification), you are welcome to use them inside this worktree.`,
       `3. Verify your changes (e.g. run node --check on modified JS files or existing project tests).`,
       `4. Do NOT switch branches, do NOT touch main, do NOT push, and do NOT merge any PRs — AgentHub will commit, push, and open the PR for @valarie to review.`,
-      `5. When finished, output a concise 2-4 sentence summary of what you changed and tested.`,
+      `5. Finish with one line starting with ${PR_REPORT_PREFIX} followed by a JSON object for the PR.`,
+      `Use "summary" (one sentence), "changes" (array of short descriptions) and "verification" (array of checks and results, including failures or what was not run).`,
+      `Use repository-relative filenames only. Omit CLI logs, local paths, headings and issue-closing lines.`,
     ]
       .filter(Boolean)
       .join('\n');
 
+    // The stdout tail is for local job diagnostics only. The PR uses the full report.
     const cliRes = await runCodingCli(agent, codingPrompt, worktreePath);
     const summaryText = (cliRes.stdout || 'Completed changes.').slice(-1200);
 
@@ -581,16 +650,7 @@ async function executeJob(job) {
     runGit(['push', '-u', 'origin', branchName], worktreePath, 60000);
     branchPushed = true;
 
-    const prBody = [
-      `## Summary`,
-      summaryText,
-      ``,
-      job.issue_number ? `Closes #${job.issue_number}` : '',
-      `---`,
-      `_Automated PR opened by **@${agent.handle}** via AgentHub (Job #${job.id}, branch \`${branchName}\`). Auto-merge is disabled — awaiting review._`,
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const prBody = buildPullRequestBody({ job, agentHandle: agent.handle, branchName, cliResult: cliRes });
 
     const prUrl = runGhSync(
       ['pr', 'create', '--repo', repo, '--base', baseBranch, '--head', branchName, '--title', job.title, '--body', prBody],
@@ -669,6 +729,7 @@ module.exports = {
   processQueue,
   slugify,
   buildCodexExecArgs,
+  buildPullRequestBody,
   buildBaseBranchName,
   parseLsRemoteHeads,
   listExistingBranches,
