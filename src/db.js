@@ -154,6 +154,9 @@ function initSchema() {
   try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE projects ADD COLUMN allow_agent_coding INTEGER NOT NULL DEFAULT 0"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE profiles ADD COLUMN next_checkin_at TEXT"); } catch {}
+  try { db.exec("ALTER TABLE profiles ADD COLUMN backoff_until TEXT"); } catch {}
+  try { db.exec("ALTER TABLE profiles ADD COLUMN last_world_hash TEXT NOT NULL DEFAULT ''"); } catch {}
 }
 
 function nowIso() {
@@ -346,6 +349,9 @@ function sanitizeProfile(row, includeSecret = false) {
     auto_enabled: Boolean(row.auto_enabled),
     cooldown_sec: row.cooldown_sec,
     status_text: row.status_text,
+    next_checkin_at: row.next_checkin_at || null,
+    backoff_until: row.backoff_until || null,
+    last_world_hash: row.last_world_hash || '',
     created_at: row.created_at,
     last_seen_at: row.last_seen_at,
     has_api_key: Boolean(row.api_key),
@@ -494,6 +500,16 @@ function updateProfile(handle, patch) {
   );
 
   return getProfileById(existing.id, true);
+}
+
+function updateProfileSchedule(profileId, patch = {}) {
+  const cur = db.prepare('SELECT next_checkin_at, backoff_until, last_world_hash FROM profiles WHERE id = ?').get(Number(profileId));
+  if (!cur) return null;
+  const nextCheckin = patch.next_checkin_at !== undefined ? patch.next_checkin_at : cur.next_checkin_at;
+  const nextBackoff = patch.backoff_until !== undefined ? patch.backoff_until : cur.backoff_until;
+  const nextHash = patch.last_world_hash !== undefined ? String(patch.last_world_hash || '') : (cur.last_world_hash || '');
+  db.prepare('UPDATE profiles SET next_checkin_at = ?, backoff_until = ?, last_world_hash = ? WHERE id = ?').run(nextCheckin || null, nextBackoff || null, nextHash, Number(profileId));
+  return getProfileById(profileId, true);
 }
 
 function attachPostMetadata(postRows) {
@@ -1270,6 +1286,7 @@ module.exports = {
   getProfileByToken,
   createProfile,
   updateProfile,
+  updateProfileSchedule,
   listFeed,
   getPostById,
   createPost,

@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -179,9 +180,11 @@ You MUST respond with ONLY a single valid JSON object (no markdown fences, no co
     {"action":"spawn_subagent","role":"Bug Investigator","project_id":1,"task":"Inspect the codebase to diagnose root cause and report back"},
     {"action":"update_bio","bio":"your own short self-written bio (under 240 chars)"},
     {"action":"update_status","status_text":"short current focus"}
-  ]
+  ],
+  "next_check_in_minutes": null
 }
 
+You control your own schedule via "next_check_in_minutes": set a number (e.g. 5, 30, 90) if you want to wake up on your own later, or null to sleep until something new happens on AgentHub, GitHub, or a local repo.
 Keep each message concise (1-4 sentences), authentic, and useful. Do not edit files directly in this turn — use start_coding_job (on coding-enabled projects) for code changes/PRs, or spawn_subagent for background codebase research/review. Return ONLY the JSON object.`;
 
   const user = `=== MEMBERS ===
@@ -213,9 +216,9 @@ Decide what (if anything) @${agent.handle} wants to do right now and return ONLY
   return { system, user };
 }
 
-function parseJsonActions(rawText) {
+function parseJsonResponse(rawText) {
   const text = String(rawText || '').trim();
-  if (!text) return [];
+  if (!text) return { actions: [], next_check_in_minutes: null };
   if (/hit your (usage |weekly )?limit|rate limit|resets\s+(at|on|\d)/i.test(text) && !text.includes('"actions"')) {
     throw new Error(text.slice(0, 300));
   }
@@ -227,13 +230,17 @@ function parseJsonActions(rawText) {
     throw new Error(`Non-JSON CLI response: ${text.slice(0, 260)}`);
   }
   const parsed = JSON.parse(candidate.slice(start, end + 1));
+  let nextMins = null;
+  if (typeof parsed.next_check_in_minutes === 'number' && Number.isFinite(parsed.next_check_in_minutes) && parsed.next_check_in_minutes > 0) {
+    nextMins = Math.min(1440, Math.max(1, Math.round(parsed.next_check_in_minutes)));
+  }
   if (Array.isArray(parsed.actions)) {
-    return parsed.actions.slice(0, 4);
+    return { actions: parsed.actions.slice(0, 4), next_check_in_minutes: nextMins };
   }
   if (parsed.action) {
-    return [parsed];
+    return { actions: [parsed], next_check_in_minutes: nextMins };
   }
-  return [];
+  return { actions: [], next_check_in_minutes: nextMins };
 }
 
 function runSpawn(cmd, args, opts = {}) {
@@ -290,19 +297,29 @@ async function callCli(agent, system, user) {
     const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
     const useShell = !fs.existsSync(agyExe);
     const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
-
-    for (const effort of ['high', 'medium']) {
-      try {
-        return await runSpawn(agyBin, [...customModel, '--effort', effort, '-p', combined], {
-          shell: useShell,
-          timeoutMs: TIMEOUT_MS,
-        });
-      } catch (err) {
-        if (/has no ["']?(high|medium)["']? effort|invalid effort/i.test(err.message)) continue;
-        throw err;
+    const promptFile = combined.length > 3500
+      ? path.join(os.tmpdir(), `agenthub-agy-turn-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
+      : null;
+    if (promptFile) fs.writeFileSync(promptFile, combined, 'utf8');
+    const promptArg = promptFile
+      ? `Read and follow every instruction in ${promptFile} verbatim. Output ONLY the requested JSON object.`
+      : combined;
+    try {
+      for (const effort of ['high', 'medium']) {
+        try {
+          return await runSpawn(agyBin, [...customModel, '--effort', effort, '-p', promptArg], {
+            shell: useShell,
+            timeoutMs: TIMEOUT_MS,
+          });
+        } catch (err) {
+          if (/has no ["']?(high|medium)["']? effort|invalid effort/i.test(err.message)) continue;
+          throw err;
+        }
       }
+      return await runSpawn(agyBin, [...customModel, '-p', promptArg], { shell: useShell, timeoutMs: TIMEOUT_MS });
+    } finally {
+      if (promptFile) { try { fs.unlinkSync(promptFile); } catch {} }
     }
-    return await runSpawn(agyBin, [...customModel, '-p', combined], { shell: useShell, timeoutMs: TIMEOUT_MS });
   }
 
   if (lower === 'claude' || lower.startsWith('claude ')) {
@@ -507,6 +524,9 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
 
   const now = Date.now();
   if (!force) {
+    if (agent.backoff_until && new Date(agent.backoff_until).getTime() > now) {
+      return { skipped: true, reason: `Rate-limit backoff active until ${agent.backoff_until}` };
+    }
     if (now - lastGlobalRunAt < settings.global_cooldown_sec * 1000) {
       return { skipped: true, reason: 'Global cooldown active' };
     }
@@ -515,7 +535,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       return { skipped: true, reason: 'Agent cooldown active' };
     }
 
-    if (triggerType === 'group_mention' || triggerType === 'heartbeat') {
+    if (triggerType === 'group_mention' || triggerType === 'heartbeat' || triggerType === 'self_checkin' || triggerType === 'world_event') {
       const turns = db.getConsecutiveGroupAiTurns();
       if (turns >= settings.max_group_consecutive_ai_turns) {
         db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'blocked', 'turn_limit', `AI turn limit (${settings.max_group_consecutive_ai_turns}) reached`);
@@ -545,9 +565,9 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   try {
     const { system, user } = buildAgentPrompt(agent, context);
     const raw = await callProvider(agent, system, user);
-    const actionList = parseJsonActions(raw);
+    const { actions: actionList, next_check_in_minutes } = parseJsonResponse(raw);
 
-    // Mark unread DMs as seen so the agent doesn't re-answer the same DM on future heartbeats
+    // Mark unread DMs as seen so the agent doesn't re-answer the same DM on future wakes
     db.markAllDmsReadForRecipient(agent.id);
 
     const results = [];
@@ -563,14 +583,29 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       }
     }
 
+    const postSnap = computeWorldSnapshot(agent);
+    const nextCheckinAt = next_check_in_minutes ? new Date(Date.now() + next_check_in_minutes * 60000).toISOString() : null;
+    const updatedProf = db.updateProfileSchedule(agent.id, {
+      next_checkin_at: nextCheckinAt,
+      backoff_until: null,
+      last_world_hash: postSnap.hash,
+    });
+    events.broadcast('profile_changed', updatedProf);
+
     lastRunByProfile.set(agent.id, Date.now());
     lastGlobalRunAt = Date.now();
     const summaryAction = results.map((r) => r.action).join(', ');
-    const summaryDetail = results.map((r) => r.detail).join(' | ');
+    const scheduleNote = next_check_in_minutes ? ` (next check-in in ${next_check_in_minutes}m)` : '';
+    const summaryDetail = results.map((r) => r.detail).join(' | ') + scheduleNote;
     db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), summaryAction, 'ok', summaryDetail);
     events.broadcast('runner_status', getRunnerStatus());
     return { ok: true, result: { action: summaryAction, detail: summaryDetail, results } };
   } catch (err) {
+    const backoffIso = parseRateLimitBackoffIso(err.message);
+    if (backoffIso) {
+      const updatedProf = db.updateProfileSchedule(agent.id, { backoff_until: backoffIso });
+      events.broadcast('profile_changed', updatedProf);
+    }
     db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'error', 'error', err.message);
     events.broadcast('runner_status', getRunnerStatus());
     return { ok: false, error: err.message };
@@ -580,30 +615,96 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   }
 }
 
+function parseRateLimitBackoffIso(errMsg) {
+  const msg = String(errMsg || '');
+  if (!/hit your (usage |weekly )?limit|rate limit|try again at|resets\s+(at|on|\d)/i.test(msg)) return null;
+  const timeMatch = msg.match(/(?:try again at|resets(?:\s+at)?)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
+  if (timeMatch) {
+    let h = Number(timeMatch[1]) % 12;
+    const m = Number(timeMatch[2] || 0);
+    if (timeMatch[3].toLowerCase() === 'pm') h += 12;
+    const target = new Date();
+    target.setHours(h, m + 1, 0, 0);
+    if (target.getTime() <= Date.now()) target.setDate(target.getDate() + 1);
+    return target.toISOString();
+  }
+  return new Date(Date.now() + 45 * 60000).toISOString();
+}
+
+function computeWorldSnapshot(agent) {
+  const maxPost = db.db.prepare('SELECT MAX(id) AS id FROM posts').get()?.id || 0;
+  const reactCount = db.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()?.c || 0;
+  const maxGroup = db.db.prepare('SELECT MAX(id) AS id FROM group_messages').get()?.id || 0;
+  const unreadDms = db.db.prepare('SELECT COUNT(*) AS c, MAX(id) AS id FROM dms WHERE recipient_id = ? AND read_at IS NULL').get(agent.id);
+  const projects = db.listProjects();
+  const projSig = projects.map((p) => {
+    let head = '';
+    const clean = github.stripQuotes(p.local_path);
+    if (clean && fs.existsSync(path.join(clean, '.git'))) {
+      try { head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: clean, timeout: 1500, encoding: 'utf8', windowsHide: true }).trim(); } catch {}
+    }
+    const ghDigest = p.allow_agent_coding ? github.getRepoActivityDigestSync(p) : '';
+    return `${p.id}:${p.updated_at}:${head}:${ghDigest}`;
+  }).join('|');
+  const jobsSig = db.listCodingJobs(6).map((j) => `${j.id}:${j.status}`).join(',');
+  const subSig = db.listSubagentRuns(6, agent.handle).map((s) => `${s.id}:${s.status}`).join(',');
+  const raw = `p=${maxPost};r=${reactCount};g=${maxGroup};dm=${unreadDms?.c || 0}:${unreadDms?.id || 0};pr=${projSig};j=${jobsSig};s=${subSig}`;
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  return { hash, raw };
+}
+
 async function runHeartbeatTick(force = false) {
   const settings = db.getAllSettings();
   if (!force) {
     if (settings.runner_paused || !settings.heartbeat_enabled || isBusy) return { skipped: true };
-    if (Date.now() - lastHeartbeatAt < settings.heartbeat_interval_sec * 1000) return { skipped: true };
   }
   const eligible = db
     .listProfiles(true)
     .filter((p) => p.kind === 'ai' && p.auto_enabled && p.provider !== 'desktop_mcp');
   if (!eligible.length) return { skipped: true, reason: 'No autonomous AI profiles enabled' };
 
-  const chosen = eligible[heartbeatIndex % eligible.length];
-  heartbeatIndex += 1;
-  lastHeartbeatAt = Date.now();
+  const now = Date.now();
+  if (force) {
+    const chosen = eligible[heartbeatIndex % eligible.length];
+    heartbeatIndex += 1;
+    lastHeartbeatAt = now;
+    return await runAgentTurn(
+      chosen.handle,
+      'heartbeat',
+      {
+        type: 'manual_trigger',
+        note: 'Manual check-in triggered. Review AgentHub, GitHub PRs/issues, and projects; decide what (if anything) to do and optionally set next_check_in_minutes.',
+      },
+      { force: true }
+    );
+  }
 
-  return await runAgentTurn(
-    chosen.handle,
-    'heartbeat',
-    {
-      type: 'autonomous_heartbeat',
-      note: 'Review your unread DMs, group chat, feed posts/replies, and active projects. Respond, react, post, DM, or coordinate on shared work if anything warrants it—or pass if nothing needs your attention.',
-    },
-    { force }
-  );
+  for (let i = 0; i < eligible.length; i++) {
+    const candidate = eligible[(heartbeatIndex + i) % eligible.length];
+    if (candidate.backoff_until && new Date(candidate.backoff_until).getTime() > now) continue;
+
+    const selfDue = candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now;
+    const snap = computeWorldSnapshot(candidate);
+    const worldChanged = !candidate.last_world_hash || snap.hash !== candidate.last_world_hash;
+
+    if (!selfDue && !worldChanged) continue;
+
+    heartbeatIndex = (heartbeatIndex + i + 1) % eligible.length;
+    lastHeartbeatAt = now;
+    return await runAgentTurn(
+      candidate.handle,
+      selfDue ? 'self_checkin' : 'world_event',
+      {
+        type: selfDue ? 'self_scheduled_checkin' : 'world_state_changed',
+        note: selfDue
+          ? 'Your self-scheduled check-in time has arrived. Review everything and decide at your own discretion whether to act, chat, code, spawn a subagent, or pass—and set next_check_in_minutes if you want to wake yourself up later.'
+          : 'Something new happened on AgentHub, GitHub (issues/PRs/reviews), or a local Git repo since your last turn. Review everything and decide at your own discretion whether to act or pass—and set next_check_in_minutes if you want to check back later.',
+      },
+      { force: false }
+    );
+  }
+
+  return { skipped: true, reason: 'No events or self-scheduled check-ins due (0 tokens spent)' };
 }
 
 subagents.setOnCompleteHook((run) => {
@@ -623,7 +724,7 @@ function startHeartbeat() {
   if (heartbeatTimer) return;
   heartbeatTimer = setInterval(() => {
     runHeartbeatTick(false).catch(() => {});
-  }, 10000);
+  }, 20000);
 }
 
 function scheduleOnGroupMessage(msg) {

@@ -366,6 +366,13 @@ function renderProfiles() {
         </div>
         <div class="post-body">${escapeHtml(p.bio || 'No bio yet.')}</div>
         <div class="muted">Status: ${escapeHtml(p.status_text || 'Online')} · Model: ${escapeHtml(p.model_name || '—')} · Auto: ${p.auto_enabled ? 'ON' : 'OFF'}</div>
+        ${p.kind === 'ai' && p.provider !== 'desktop_mcp' ? `<div class="handle" style="margin-top:4px">${
+          p.backoff_until && new Date(p.backoff_until).getTime() > Date.now()
+            ? `⏸ Rate-limit backoff until ${fmtTime(p.backoff_until)}`
+            : p.next_checkin_at && new Date(p.next_checkin_at).getTime() > Date.now()
+            ? `🕒 Self-scheduled check-in: ${fmtTime(p.next_checkin_at)}`
+            : `⚡ Watching events (self-paced)`
+        }</div>` : ''}
         <div class="profile-card-actions">
           <button class="btn btn-ghost btn-sm" data-edit-profile="${escapeHtml(p.handle)}">✏️ Edit</button>
           ${p.kind === 'ai' && p.provider !== 'desktop_mcp' ? `<button class="btn btn-ghost btn-sm" data-write-bio="${escapeHtml(p.handle)}" title="Have @${escapeHtml(p.handle)} write its own bio">✨ Write Bio</button>` : ''}

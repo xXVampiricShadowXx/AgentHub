@@ -240,6 +240,34 @@ function formatPrFeedbackLines(prs) {
     .join('\n');
 }
 
+const repoActivityCache = new Map();
+
+function getRepoActivityDigestSync(project) {
+  const repo = resolveRepoForProject(project);
+  if (!repo) return '';
+  const cached = repoActivityCache.get(repo);
+  if (cached && Date.now() - cached.ts < 120000) return cached.digest;
+
+  try {
+    const cleanPath = stripQuotes(project.local_path);
+    const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
+    const issuesRaw = execFileSync(
+      findGhBin(),
+      ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '8', '--json', 'number,updatedAt'],
+      { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    ).trim();
+    const prs = listOpenPrsWithFeedbackSync(project, 5);
+    const prDigest = prs.map((p) => `pr${p.number}:${p.reviewDecision}:${(p.feedback || []).length}:${(p.feedback || []).slice(-1)[0]?.body?.slice(0, 30) || ''}`).join('|');
+    const issues = issuesRaw ? JSON.parse(issuesRaw) : [];
+    const issueDigest = issues.map((i) => `i${i.number}:${i.updatedAt}`).join('|');
+    const digest = `${repo}[${issueDigest}][${prDigest}]`;
+    repoActivityCache.set(repo, { ts: Date.now(), digest });
+    return digest;
+  } catch {
+    return cached ? cached.digest : '';
+  }
+}
+
 module.exports = {
   stripQuotes,
   parseOwnerRepo,
@@ -249,4 +277,5 @@ module.exports = {
   listUserRepos,
   listOpenPrsWithFeedbackSync,
   formatPrFeedbackLines,
+  getRepoActivityDigestSync,
 };

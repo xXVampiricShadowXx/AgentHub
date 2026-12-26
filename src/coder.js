@@ -86,24 +86,35 @@ async function runCodingCli(agent, promptText, worktreePath) {
     const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
     const useShell = !fs.existsSync(agyExe);
     const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
+    const promptFile = promptText.length > 3500
+      ? path.join(os.tmpdir(), `agenthub-agy-code-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
+      : null;
+    if (promptFile) fs.writeFileSync(promptFile, promptText, 'utf8');
+    const promptArg = promptFile
+      ? `Read and follow every instruction in ${promptFile} verbatim.`
+      : promptText;
 
-    for (const effort of ['max', 'xhigh', 'high']) {
-      try {
-        return await runSpawnCwd(agyBin, [...customModel, '--effort', effort, '-p', promptText], {
-          cwd: worktreePath,
-          shell: useShell,
-          timeoutMs: TIMEOUT_MS,
-        });
-      } catch (err) {
-        if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) continue;
-        throw err;
+    try {
+      for (const effort of ['max', 'xhigh', 'high']) {
+        try {
+          return await runSpawnCwd(agyBin, [...customModel, '--effort', effort, '-p', promptArg], {
+            cwd: worktreePath,
+            shell: useShell,
+            timeoutMs: TIMEOUT_MS,
+          });
+        } catch (err) {
+          if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) continue;
+          throw err;
+        }
       }
+      return await runSpawnCwd(agyBin, [...customModel, '-p', promptArg], {
+        cwd: worktreePath,
+        shell: useShell,
+        timeoutMs: TIMEOUT_MS,
+      });
+    } finally {
+      if (promptFile) { try { fs.unlinkSync(promptFile); } catch {} }
     }
-    return await runSpawnCwd(agyBin, [...customModel, '-p', promptText], {
-      cwd: worktreePath,
-      shell: useShell,
-      timeoutMs: TIMEOUT_MS,
-    });
   }
 
   if (lower === 'claude' || lower.startsWith('claude ')) {
