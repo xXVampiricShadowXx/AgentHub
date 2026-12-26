@@ -44,10 +44,7 @@ function findGhBinary() {
     'C:\\Program Files\\GitHub CLI\\gh.exe',
     'C:\\Program Files (x86)\\GitHub CLI\\gh.exe',
   ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return 'gh';
+  return candidates.find((c) => fs.existsSync(c)) || 'gh';
 }
 
 function runGh(args, cwd) {
@@ -164,30 +161,39 @@ async function listUserRepos(limit = 50) {
   }));
 }
 
+const PR_FEEDBACK_CACHE_TTL_MS = 60000;
+const REPO_ACTIVITY_CACHE_TTL_MS = 120000;
+
 const prFeedbackCache = new Map();
 
-function findGhBin() {
-  const candidates = [
-    'C:\\Program Files\\GitHub CLI\\gh.exe',
-    'C:\\Program Files (x86)\\GitHub CLI\\gh.exe',
-  ];
-  return candidates.find((c) => fs.existsSync(c)) || 'gh';
+function clearPrFeedbackCache() {
+  prFeedbackCache.clear();
 }
 
-function listOpenPrsWithFeedbackSync(project, limit = 5) {
+function listOpenPrsWithFeedbackSync(project, limit = 5, options = {}) {
   const repo = resolveRepoForProject(project);
   if (!repo) return [];
-  const cacheKey = `${repo}:${limit}`;
-  const cached = prFeedbackCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 60000) return cached.prs;
+  const parsedLimit = Number(limit);
+  const requestedLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : 5;
+  const fetchLimit = Math.max(requestedLimit, 5);
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const execFn = options.execFileSync || options.execSync || execFileSync;
+
+  const cached = prFeedbackCache.get(repo);
+  const now = nowFn();
+  if (cached && now - cached.ts < PR_FEEDBACK_CACHE_TTL_MS && cached.limit >= requestedLimit) {
+    return cached.prs.slice(0, requestedLimit);
+  }
 
   try {
     const cleanPath = stripQuotes(project.local_path);
     const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
-    const raw = execFileSync(
-      findGhBin(),
-      ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
-      { cwd, timeout: 6000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    const raw = String(
+      execFn(
+        options.ghBin || findGhBinary(),
+        ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(fetchLimit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
+        { cwd, timeout: 6000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      ) || ''
     ).trim();
     const prs = (raw ? JSON.parse(raw) : []).map((pr) => {
       const feedback = [];
@@ -220,10 +226,10 @@ function listOpenPrsWithFeedbackSync(project, limit = 5) {
         feedback: feedback.slice(-5),
       };
     });
-    prFeedbackCache.set(cacheKey, { ts: Date.now(), prs });
-    return prs;
+    prFeedbackCache.set(repo, { ts: nowFn(), limit: fetchLimit, prs });
+    return prs.slice(0, requestedLimit);
   } catch {
-    return cached ? cached.prs : [];
+    return cached ? cached.prs.slice(0, requestedLimit) : [];
   }
 }
 
@@ -242,26 +248,41 @@ function formatPrFeedbackLines(prs) {
 
 const repoActivityCache = new Map();
 
-function getRepoActivityDigestSync(project) {
+function clearRepoActivityCache() {
+  repoActivityCache.clear();
+}
+
+function clearCaches() {
+  clearPrFeedbackCache();
+  clearRepoActivityCache();
+}
+
+function getRepoActivityDigestSync(project, options = {}) {
   const repo = resolveRepoForProject(project);
   if (!repo) return '';
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const execFn = options.execFileSync || options.execSync || execFileSync;
+
   const cached = repoActivityCache.get(repo);
-  if (cached && Date.now() - cached.ts < 120000) return cached.digest;
+  const now = nowFn();
+  if (cached && now - cached.ts < REPO_ACTIVITY_CACHE_TTL_MS) return cached.digest;
 
   try {
     const cleanPath = stripQuotes(project.local_path);
     const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
-    const issuesRaw = execFileSync(
-      findGhBin(),
-      ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '8', '--json', 'number,updatedAt'],
-      { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    const issuesRaw = String(
+      execFn(
+        options.ghBin || findGhBinary(),
+        ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '8', '--json', 'number,updatedAt'],
+        { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      ) || ''
     ).trim();
-    const prs = listOpenPrsWithFeedbackSync(project, 5);
+    const prs = listOpenPrsWithFeedbackSync(project, 5, options);
     const prDigest = prs.map((p) => `pr${p.number}:${p.reviewDecision}:${(p.feedback || []).length}:${(p.feedback || []).slice(-1)[0]?.body?.slice(0, 30) || ''}`).join('|');
     const issues = issuesRaw ? JSON.parse(issuesRaw) : [];
     const issueDigest = issues.map((i) => `i${i.number}:${i.updatedAt}`).join('|');
     const digest = `${repo}[${issueDigest}][${prDigest}]`;
-    repoActivityCache.set(repo, { ts: Date.now(), digest });
+    repoActivityCache.set(repo, { ts: nowFn(), digest });
     return digest;
   } catch {
     return cached ? cached.digest : '';
@@ -269,13 +290,19 @@ function getRepoActivityDigestSync(project) {
 }
 
 module.exports = {
+  PR_FEEDBACK_CACHE_TTL_MS,
+  REPO_ACTIVITY_CACHE_TTL_MS,
   stripQuotes,
   parseOwnerRepo,
   resolveRepoForProject,
+  findGhBinary,
   createGitHubIssue,
   listGitHubIssues,
   listUserRepos,
   listOpenPrsWithFeedbackSync,
   formatPrFeedbackLines,
   getRepoActivityDigestSync,
+  clearPrFeedbackCache,
+  clearRepoActivityCache,
+  clearCaches,
 };

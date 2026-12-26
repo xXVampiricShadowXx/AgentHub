@@ -41,22 +41,86 @@ function normalizeRemoteUrl(raw) {
   return trimmed;
 }
 
-function getGitSnapshot(dirPath) {
+function parsePorcelainStatus(rawOutput) {
+  const lines = String(rawOutput || '')
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0);
+  let branch = 'HEAD';
+  let dirty = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (i === 0 && line.startsWith('##')) {
+      let header = line.slice(2).trim();
+      const unbornMatch = header.match(/^(?:No commits yet on|Initial commit on)\s+(.+)$/i);
+      if (unbornMatch) {
+        header = unbornMatch[1].trim();
+      }
+      if (!header || /^(?:HEAD(?:\s*\(.*\))?|\(no branch\))$/i.test(header)) {
+        branch = 'HEAD';
+      } else {
+        const trackingIdx = header.indexOf('...');
+        if (trackingIdx !== -1) {
+          branch = header.slice(0, trackingIdx).trim() || 'HEAD';
+        } else {
+          branch = header.replace(/\s+\[[^\]]+\]$/, '').trim() || 'HEAD';
+        }
+      }
+      continue;
+    }
+    if (line.trim().length > 0) {
+      dirty += 1;
+    }
+  }
+
+  return { branch, dirty };
+}
+
+function getGitSnapshot(dirPath, options = {}) {
   const cleanDir = github.stripQuotes(dirPath);
   if (!cleanDir) return { summary: '', remoteUrl: '' };
+  const execFn = options.execFileSync || options.execSync || execFileSync;
+  const existsFn = options.existsSync || fs.existsSync;
+  const includeRemote = options.includeRemote !== false;
   try {
-    if (!fs.existsSync(path.join(cleanDir, '.git'))) return { summary: '', remoteUrl: '' };
+    if (!existsFn(path.join(cleanDir, '.git'))) return { summary: '', remoteUrl: '' };
     dirPath = cleanDir;
-    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
-    const commits = execFileSync('git', ['log', '-n', '3', '--oneline'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' }).trim();
-    const dirty = execFileSync('git', ['status', '-s'], { cwd: dirPath, timeout: 2000, encoding: 'utf8' })
-      .trim()
-      .split(/\r?\n/)
-      .filter(Boolean).length;
-    let remoteUrl = '';
+    const statusOut = String(
+      execFn('git', ['status', '--porcelain=v1', '-b'], {
+        cwd: dirPath,
+        timeout: 2000,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }) || ''
+    );
+    const { branch, dirty } = parsePorcelainStatus(statusOut);
+    let commits = '';
     try {
-      remoteUrl = normalizeRemoteUrl(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: dirPath, timeout: 1500, encoding: 'utf8' }));
+      commits = String(
+        execFn('git', ['log', '-n', '3', '--oneline'], {
+          cwd: dirPath,
+          timeout: 2000,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }) || ''
+      ).trim();
     } catch {}
+    let remoteUrl = '';
+    if (includeRemote) {
+      try {
+        remoteUrl = normalizeRemoteUrl(
+          execFn('git', ['remote', 'get-url', 'origin'], {
+            cwd: dirPath,
+            timeout: 1500,
+            encoding: 'utf8',
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        );
+      } catch {}
+    }
     return {
       summary: `Git branch: ${branch} (${dirty} modified files) | Recent commits: ${commits.replace(/\r?\n/g, ' ; ')}`,
       remoteUrl,
@@ -66,21 +130,26 @@ function getGitSnapshot(dirPath) {
   }
 }
 
-function buildProjectsContext() {
-  const projects = db.listProjects();
+function buildProjectsContext(options = {}) {
+  const dbRef = options.db || db;
+  const githubRef = options.github || github;
+  const getGitSnap =
+    options.getGitSnapshot ||
+    ((dirPath, snapOpts) => getGitSnapshot(dirPath, { ...options, ...snapOpts }));
+  const projects = dbRef.listProjects();
   if (!projects.length) return '(no projects registered yet)';
   return projects
     .map((pr) => {
-      const gitSnap = getGitSnapshot(pr.local_path);
+      const gitSnap = getGitSnap(pr.local_path, { includeRemote: !pr.github_url });
       const repoUrl = pr.github_url || gitSnap.remoteUrl;
-      const jobs = db.listCodingJobs(4, pr.id);
+      const jobs = dbRef.listCodingJobs(4, pr.id);
       const jobsSummary = jobs.length
         ? jobs
             .map((j) => `    - Job #${j.id} [${j.status}] @${j.agent_handle}${j.issue_number ? ` (Issue #${j.issue_number})` : ''}: ${j.title}${j.pr_url ? ` -> ${j.pr_url}` : ''}`)
             .join('\n')
         : '';
-      const openPrs = pr.allow_agent_coding ? github.listOpenPrsWithFeedbackSync(pr, 4) : [];
-      const prFeedback = github.formatPrFeedbackLines(openPrs);
+      const openPrs = pr.allow_agent_coding ? githubRef.listOpenPrsWithFeedbackSync(pr, 4) : [];
+      const prFeedback = (githubRef.formatPrFeedbackLines || github.formatPrFeedbackLines)(openPrs);
       const trimmedNotes = pr.notes ? (pr.notes.length > 900 ? '... ' + pr.notes.slice(-900) : pr.notes) : '';
       return [
         `[Project #${pr.id}] ${pr.name} (status: ${pr.status}${pr.assigned_handles ? `, team: ${pr.assigned_handles}` : ''})`,
@@ -631,44 +700,80 @@ function parseRateLimitBackoffIso(errMsg) {
   return new Date(Date.now() + 45 * 60000).toISOString();
 }
 
-function computeWorldSnapshot(agent) {
-  const maxPost = db.db.prepare('SELECT MAX(id) AS id FROM posts').get()?.id || 0;
-  const reactCount = db.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()?.c || 0;
-  const maxGroup = db.db.prepare('SELECT MAX(id) AS id FROM group_messages').get()?.id || 0;
-  const unreadDms = db.db.prepare('SELECT COUNT(*) AS c, MAX(id) AS id FROM dms WHERE recipient_id = ? AND read_at IS NULL').get(agent.id);
-  const projects = db.listProjects();
-  const projSig = projects.map((p) => {
-    let head = '';
-    const clean = github.stripQuotes(p.local_path);
-    if (clean && fs.existsSync(path.join(clean, '.git'))) {
-      try { head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: clean, timeout: 1500, encoding: 'utf8', windowsHide: true }).trim(); } catch {}
-    }
-    const ghDigest = p.allow_agent_coding ? github.getRepoActivityDigestSync(p) : '';
-    return `${p.id}:${p.updated_at}:${head}:${ghDigest}`;
-  }).join('|');
-  const jobsSig = db.listCodingJobs(6).map((j) => `${j.id}:${j.status}`).join(',');
-  const subSig = db.listSubagentRuns(6, agent.handle).map((s) => `${s.id}:${s.status}`).join(',');
-  const raw = `p=${maxPost};r=${reactCount};g=${maxGroup};dm=${unreadDms?.c || 0}:${unreadDms?.id || 0};pr=${projSig};j=${jobsSig};s=${subSig}`;
+function computeSharedWorldSnapshot(options = {}) {
+  const dbRef = options.db || db;
+  const githubRef = options.github || github;
+  const execFn = options.execFileSync || options.execSync || execFileSync;
+  const existsFn = options.existsSync || fs.existsSync;
+
+  const maxPost = dbRef.db.prepare('SELECT MAX(id) AS id FROM posts').get()?.id || 0;
+  const reactCount = dbRef.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()?.c || 0;
+  const maxGroup = dbRef.db.prepare('SELECT MAX(id) AS id FROM group_messages').get()?.id || 0;
+  const projects = dbRef.listProjects();
+  const stripQuotesFn = githubRef.stripQuotes || github.stripQuotes;
+  const projSig = projects
+    .map((p) => {
+      let head = '';
+      const clean = stripQuotesFn(p.local_path);
+      if (clean && existsFn(path.join(clean, '.git'))) {
+        try {
+          head = String(
+            execFn('git', ['rev-parse', '--short', 'HEAD'], {
+              cwd: clean,
+              timeout: 1500,
+              encoding: 'utf8',
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }) || ''
+          ).trim();
+        } catch {}
+      }
+      const ghDigest = p.allow_agent_coding ? githubRef.getRepoActivityDigestSync(p) : '';
+      return `${p.id}:${p.updated_at}:${head}:${ghDigest}`;
+    })
+    .join('|');
+  const jobsSig = dbRef
+    .listCodingJobs(6)
+    .map((j) => `${j.id}:${j.status}`)
+    .join(',');
+
+  return { maxPost, reactCount, maxGroup, projSig, jobsSig };
+}
+
+function computeWorldSnapshot(agent, sharedWorld = null, options = {}) {
+  const dbRef = options.db || db;
+  const shared = sharedWorld || computeSharedWorldSnapshot(options);
+  const unreadDms = dbRef.db
+    .prepare('SELECT COUNT(*) AS c, MAX(id) AS id FROM dms WHERE recipient_id = ? AND read_at IS NULL')
+    .get(agent.id);
+  const subSig = dbRef
+    .listSubagentRuns(6, agent.handle)
+    .map((s) => `${s.id}:${s.status}`)
+    .join(',');
+  const raw = `p=${shared.maxPost};r=${shared.reactCount};g=${shared.maxGroup};dm=${unreadDms?.c || 0}:${unreadDms?.id || 0};pr=${shared.projSig};j=${shared.jobsSig};s=${subSig}`;
   const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
   return { hash, raw };
 }
 
-async function runHeartbeatTick(force = false) {
-  const settings = db.getAllSettings();
+async function runHeartbeatTick(force = false, options = {}) {
+  const dbRef = options.db || db;
+  const runTurnFn = options.runAgentTurn || runAgentTurn;
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const settings = dbRef.getAllSettings();
   if (!force) {
     if (settings.runner_paused || !settings.heartbeat_enabled || isBusy) return { skipped: true };
   }
-  const eligible = db
+  const eligible = dbRef
     .listProfiles(true)
     .filter((p) => p.kind === 'ai' && p.auto_enabled && p.provider !== 'desktop_mcp');
   if (!eligible.length) return { skipped: true, reason: 'No autonomous AI profiles enabled' };
 
-  const now = Date.now();
+  const now = nowFn();
   if (force) {
     const chosen = eligible[heartbeatIndex % eligible.length];
     heartbeatIndex += 1;
     lastHeartbeatAt = now;
-    return await runAgentTurn(
+    return await runTurnFn(
       chosen.handle,
       'heartbeat',
       {
@@ -679,19 +784,28 @@ async function runHeartbeatTick(force = false) {
     );
   }
 
+  let sharedWorld = null;
   for (let i = 0; i < eligible.length; i++) {
     const candidate = eligible[(heartbeatIndex + i) % eligible.length];
     if (candidate.backoff_until && new Date(candidate.backoff_until).getTime() > now) continue;
 
-    const selfDue = candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now;
-    const snap = computeWorldSnapshot(candidate);
-    const worldChanged = !candidate.last_world_hash || snap.hash !== candidate.last_world_hash;
+    const selfDue = Boolean(candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now);
+    let worldChanged = false;
+    if (!selfDue) {
+      if (!candidate.last_world_hash) {
+        worldChanged = true;
+      } else {
+        if (!sharedWorld) sharedWorld = computeSharedWorldSnapshot(options);
+        const snap = computeWorldSnapshot(candidate, sharedWorld, options);
+        worldChanged = snap.hash !== candidate.last_world_hash;
+      }
+    }
 
     if (!selfDue && !worldChanged) continue;
 
     heartbeatIndex = (heartbeatIndex + i + 1) % eligible.length;
     lastHeartbeatAt = now;
-    return await runAgentTurn(
+    return await runTurnFn(
       candidate.handle,
       selfDue ? 'self_checkin' : 'world_event',
       {
@@ -839,4 +953,9 @@ module.exports = {
   scheduleOnPost,
   scheduleOnDm,
   getRunnerStatus,
+  parsePorcelainStatus,
+  getGitSnapshot,
+  buildProjectsContext,
+  computeSharedWorldSnapshot,
+  computeWorldSnapshot,
 };
