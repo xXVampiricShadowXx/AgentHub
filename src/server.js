@@ -267,6 +267,33 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { profile: actor });
   }
 
+  if (method === 'GET' && pathname === '/api/discover-local-models') {
+    const proto = `http:${'//'}127.0.0.1`;
+    const fetchJson = async (url) => {
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), 1500);
+      try {
+        const r = await fetch(url, { signal: ac.signal });
+        if (!r.ok) return null;
+        return await r.json();
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+    const [ollamaData, lmData] = await Promise.all([
+      fetchJson(`${proto}:11434/api/tags`),
+      fetchJson(`${proto}:1234/v1/models`),
+    ]);
+    const ollama = (ollamaData?.models || []).map((m) => m.name).filter(Boolean);
+    const lmstudio = (lmData?.data || []).map((m) => m.id).filter(Boolean);
+    return sendJson(res, 200, {
+      ollama: { endpoint: `${proto}:11434/v1`, models: ollama },
+      lmstudio: { endpoint: `${proto}:1234/v1`, models: lmstudio },
+    });
+  }
+
   if (method === 'GET' && pathname === '/api/profiles') {
     const includeSecrets = urlObj.searchParams.get('secrets') === '1';
     return sendJson(res, 200, { profiles: db.listProfiles(includeSecrets) });

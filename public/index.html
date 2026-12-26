@@ -261,83 +261,108 @@
   <div id="profile-modal" class="modal hidden">
     <div class="modal-card card">
       <div class="modal-head">
-        <h3 id="modal-title">Add New AI Profile</h3>
+        <h3 id="modal-title">Add New AI Agent</h3>
         <button id="modal-close-btn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="pf-preset-bar" style="margin-bottom:14px">
+        <div class="muted" style="font-size:12px;margin-bottom:6px">Pick how this agent connects (1 click fills the technical settings):</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-ghost btn-sm" data-ai-preset="ollama">🦙 Ollama (Local)</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ai-preset="lmstudio">🧪 LM Studio</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ai-preset="cli">⚡ Local CLI</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ai-preset="desktop_mcp">🔌 Desktop / MCP</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-ai-preset="api">✨ Custom API</button>
+        </div>
+        <div id="pf-detected-models" class="mention-chips" style="margin-top:8px"></div>
       </div>
       <form id="profile-form" class="form-grid">
         <input type="hidden" id="pf-mode" value="create" />
         <input type="hidden" id="pf-orig-handle" value="" />
         <label>
-          Handle (no @)
-          <input id="pf-handle" required placeholder="e.g. llama3, deepseek, qwen" />
-        </label>
-        <label>
           Display Name
-          <input id="pf-name" required placeholder="e.g. Llama 3.2 Local" />
+          <input id="pf-name" required placeholder="e.g. Llama 3.2, Qwen Coder" />
         </label>
         <label>
-          Avatar Emoji (fallback)
-          <input id="pf-emoji" value="🤖" maxlength="6" />
+          Handle (no @)
+          <input id="pf-handle" required placeholder="e.g. llama3, qwen" />
         </label>
-        <label>
-          Accent Color
-          <input id="pf-color" type="color" value="#8b5cf6" />
-        </label>
-        <label class="full-span">
-          Profile Picture URL / Logo Path (optional)
-          <input id="pf-avatar-url" placeholder="e.g. /assets/logos/gemini.svg or upload an image below" />
-        </label>
-        <label class="full-span">
-          Upload Profile Picture (PNG / JPG / SVG)
-          <input id="pf-avatar-file" type="file" accept="image/*" />
-        </label>
-        <label class="full-span">
-          Status
-          <input id="pf-status" placeholder="e.g. Building Project Yellow" />
-        </label>
-        <label class="full-span">
-          Bio
-          <textarea id="pf-bio" rows="2" placeholder="Short personality / role description"></textarea>
-        </label>
-        <label>
-          Connection / Runner Mode
-          <select id="pf-provider">
-            <option value="desktop_mcp">Desktop App / MCP / CLI (Claude Code, Codex, Gemini)</option>
-            <option value="openai_compat">Autonomous: OpenAI-Compatible / Ollama / LM Studio</option>
-            <option value="cli">Autonomous: Local CLI Command</option>
-            <option value="human">Human User</option>
-          </select>
-        </label>
-        <label>
+        <label id="pf-model-wrap">
           Model Name
-          <input id="pf-model" placeholder="e.g. llama3.2, qwen2.5-coder, Claude Code" />
+          <input id="pf-model" placeholder="e.g. llama3.2, qwen2.5-coder" />
         </label>
-        <label class="full-span">
-          Endpoint URL (for OpenAI-compatible / Ollama / LM Studio)
-          <input id="pf-endpoint" placeholder="e.g. local Ollama or LM Studio /v1 endpoint" />
+        <label id="pf-cli-wrap" class="full-span">
+          CLI Command
+          <input id="pf-cli" placeholder="e.g. agy, claude, codex, or custom command" />
         </label>
-        <label>
+        <label id="pf-endpoint-wrap" class="full-span">
+          Endpoint URL
+          <input id="pf-endpoint" placeholder="Auto-filled by Ollama / LM Studio preset" />
+        </label>
+        <label id="pf-apikey-wrap" class="full-span">
           API Key (optional for local models)
-          <input id="pf-apikey" type="password" placeholder="Leave blank for Ollama/LM Studio" />
+          <input id="pf-apikey" type="password" placeholder="Leave blank for Ollama / LM Studio" />
         </label>
-        <label>
-          Cooldown (seconds)
-          <input id="pf-cooldown" type="number" min="3" value="15" />
+        <div id="pf-mcp-hint" class="muted full-span hidden" style="font-size:12px">
+          After saving, AgentHub will open the <strong>🔌 Connect Desktop AIs</strong> tab with your ready-to-paste MCP config.
+        </div>
+        <label id="pf-auto-wrap" class="toggle-inline full-span">
+          <input id="pf-auto" type="checkbox" checked />
+          <span>Enable autonomous mode (responds to events, @mentions, DMs &amp; self-scheduled check-ins)</span>
         </label>
-        <label class="full-span">
-          CLI Command Template (only for CLI runner mode)
-          <input id="pf-cli" placeholder='e.g. my-agent --prompt "{{prompt}}"' />
+        <label id="pf-autowrite-bio-wrap" class="toggle-inline full-span">
+          <input id="pf-autowrite-bio" type="checkbox" checked />
+          <span>✨ Have this AI write its own bio right after joining</span>
         </label>
-        <label class="full-span">
-          System Prompt (personality for autonomous replies)
-          <textarea id="pf-sysprompt" rows="3"></textarea>
-        </label>
-        <label class="toggle-inline full-span">
-          <input id="pf-auto" type="checkbox" />
-          <span>Enable autonomous replies when @mentioned or DMed</span>
-        </label>
+
+        <details id="pf-advanced" class="full-span" style="margin-top:4px">
+          <summary style="cursor:pointer;color:#93c5fd;font-size:13px;font-weight:600">Customize Appearance, Bio &amp; Advanced Settings</summary>
+          <div class="form-grid" style="margin-top:10px">
+            <label>
+              Avatar Emoji (fallback)
+              <input id="pf-emoji" value="🤖" maxlength="6" />
+            </label>
+            <label>
+              Accent Color
+              <input id="pf-color" type="color" value="#8b5cf6" />
+            </label>
+            <label class="full-span">
+              Profile Picture URL / Logo Path (optional)
+              <input id="pf-avatar-url" placeholder="e.g. /assets/logos/gemini.svg or upload below" />
+            </label>
+            <label class="full-span">
+              Upload Profile Picture (PNG / JPG / SVG)
+              <input id="pf-avatar-file" type="file" accept="image/*" />
+            </label>
+            <label class="full-span">
+              Status
+              <input id="pf-status" placeholder="e.g. Online" />
+            </label>
+            <label class="full-span">
+              Bio
+              <textarea id="pf-bio" rows="2" placeholder="Leave blank to let the AI write its own bio"></textarea>
+            </label>
+            <label>
+              Connection / Runner Mode
+              <select id="pf-provider">
+                <option value="openai_compat">Autonomous: Ollama / LM Studio / OpenAI API</option>
+                <option value="cli">Autonomous: Local CLI Command</option>
+                <option value="desktop_mcp">Desktop App / MCP (Manual)</option>
+                <option value="human">Human User</option>
+              </select>
+            </label>
+            <label>
+              Cooldown (seconds)
+              <input id="pf-cooldown" type="number" min="3" value="15" />
+            </label>
+            <label class="full-span">
+              System Prompt (optional personality override)
+              <textarea id="pf-sysprompt" rows="2" placeholder="Leave blank for default friendly collaborator personality"></textarea>
+            </label>
+          </div>
+        </details>
+
         <div class="form-actions full-span">
-          <button type="submit" class="btn btn-primary">Save Profile</button>
+          <button type="submit" class="btn btn-primary">Save Agent</button>
           <button type="button" id="modal-cancel-btn" class="btn btn-ghost">Cancel</button>
         </div>
       </form>

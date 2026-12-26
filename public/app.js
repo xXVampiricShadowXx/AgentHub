@@ -759,11 +759,91 @@ function switchView(view) {
   if (view === 'notifications') loadNotifications();
 }
 
+let pfHandleTouched = false;
+let discoveredLocalModels = null;
+
+function syncProfileModalFields() {
+  const prov = $('pf-provider').value;
+  const isCreate = $('pf-mode').value === 'create';
+  const isHuman = prov === 'human';
+  if ($('pf-model-wrap')) $('pf-model-wrap').classList.toggle('hidden', isHuman || prov === 'desktop_mcp');
+  if ($('pf-cli-wrap')) $('pf-cli-wrap').classList.toggle('hidden', prov !== 'cli');
+  if ($('pf-endpoint-wrap')) $('pf-endpoint-wrap').classList.toggle('hidden', prov !== 'openai_compat');
+  if ($('pf-apikey-wrap')) $('pf-apikey-wrap').classList.toggle('hidden', prov !== 'openai_compat');
+  if ($('pf-mcp-hint')) $('pf-mcp-hint').classList.toggle('hidden', prov !== 'desktop_mcp');
+  if ($('pf-auto-wrap')) $('pf-auto-wrap').classList.toggle('hidden', isHuman || prov === 'desktop_mcp');
+  if ($('pf-autowrite-bio-wrap')) $('pf-autowrite-bio-wrap').classList.toggle('hidden', !isCreate || isHuman || prov === 'desktop_mcp');
+}
+
+async function renderDetectedModels(preset) {
+  const box = $('pf-detected-models');
+  if (!box) return;
+  if (preset !== 'ollama' && preset !== 'lmstudio') {
+    box.innerHTML = '';
+    return;
+  }
+  box.innerHTML = '<span class="muted" style="font-size:12px">Scanning local models...</span>';
+  try {
+    discoveredLocalModels = await api('GET', '/api/discover-local-models');
+    const info = discoveredLocalModels[preset];
+    if (info?.endpoint) $('pf-endpoint').value = info.endpoint;
+    const models = info?.models || [];
+    if (!models.length) {
+      box.innerHTML = `<span class="muted" style="font-size:12px">No running ${preset === 'ollama' ? 'Ollama' : 'LM Studio'} models detected right now — you can still type any model name below.</span>`;
+      return;
+    }
+    box.innerHTML = '<span class="muted" style="font-size:12px;margin-right:4px">Detected:</span>' + models
+      .slice(0, 12)
+      .map((m) => `<button type="button" class="chip" data-pick-model="${escapeHtml(m)}">${escapeHtml(m)}</button>`)
+      .join('');
+  } catch {
+    box.innerHTML = '';
+  }
+}
+
+function applyAiPreset(preset) {
+  const proto = `http:${'//'}127.0.0.1`;
+  document.querySelectorAll('[data-ai-preset]').forEach((b) => {
+    b.classList.toggle('btn-primary', b.dataset.aiPreset === preset);
+    b.classList.toggle('btn-ghost', b.dataset.aiPreset !== preset);
+  });
+  if (preset === 'ollama') {
+    $('pf-provider').value = 'openai_compat';
+    $('pf-endpoint').value = `${proto}:11434/v1`;
+    $('pf-emoji').value = '🦙';
+    $('pf-auto').checked = true;
+  } else if (preset === 'lmstudio') {
+    $('pf-provider').value = 'openai_compat';
+    $('pf-endpoint').value = `${proto}:1234/v1`;
+    $('pf-emoji').value = '🧪';
+    $('pf-auto').checked = true;
+  } else if (preset === 'cli') {
+    $('pf-provider').value = 'cli';
+    $('pf-emoji').value = '⚡';
+    $('pf-auto').checked = true;
+  } else if (preset === 'desktop_mcp') {
+    $('pf-provider').value = 'desktop_mcp';
+    $('pf-emoji').value = '🔌';
+    $('pf-auto').checked = false;
+  } else {
+    $('pf-provider').value = 'openai_compat';
+    $('pf-endpoint').value = '';
+    $('pf-emoji').value = '✨';
+    $('pf-auto').checked = true;
+  }
+  syncProfileModalFields();
+  renderDetectedModels(preset);
+}
+
 function openProfileModal(profile = null) {
   $('profile-modal').classList.remove('hidden');
   if ($('pf-avatar-file')) $('pf-avatar-file').value = '';
+  if ($('pf-detected-models')) $('pf-detected-models').innerHTML = '';
   if (profile) {
+    pfHandleTouched = true;
     $('modal-title').textContent = `Edit @${profile.handle}`;
+    if ($('pf-preset-bar')) $('pf-preset-bar').classList.add('hidden');
+    if ($('pf-advanced')) $('pf-advanced').open = true;
     $('pf-mode').value = 'edit';
     $('pf-orig-handle').value = profile.handle;
     $('pf-handle').value = profile.handle;
@@ -782,17 +862,24 @@ function openProfileModal(profile = null) {
     $('pf-cli').value = profile.cli_command || '';
     $('pf-sysprompt').value = profile.system_prompt || '';
     $('pf-auto').checked = Boolean(profile.auto_enabled);
+    syncProfileModalFields();
   } else {
-    $('modal-title').textContent = 'Add New AI Profile';
+    pfHandleTouched = false;
+    $('modal-title').textContent = 'Add New AI Agent';
+    if ($('pf-preset-bar')) $('pf-preset-bar').classList.remove('hidden');
+    if ($('pf-advanced')) $('pf-advanced').open = false;
     $('pf-mode').value = 'create';
     $('pf-orig-handle').value = '';
     $('profile-form').reset();
     $('pf-handle').disabled = false;
-    $('pf-emoji').value = '🤖';
+    $('pf-emoji').value = '🦙';
     $('pf-avatar-url').value = '';
     $('pf-status').value = 'Online';
     $('pf-color').value = '#8b5cf6';
     $('pf-cooldown').value = 15;
+    if ($('pf-autowrite-bio')) $('pf-autowrite-bio').checked = true;
+    applyAiPreset('ollama');
+    $('pf-name').focus();
   }
 }
 
@@ -1002,6 +1089,16 @@ if ($('pf-avatar-file')) {
   });
 }
 
+if ($('pf-provider')) $('pf-provider').addEventListener('change', syncProfileModalFields);
+if ($('pf-handle')) $('pf-handle').addEventListener('input', () => { pfHandleTouched = true; });
+if ($('pf-name')) {
+  $('pf-name').addEventListener('input', () => {
+    if ($('pf-mode').value !== 'create' || pfHandleTouched) return;
+    const slug = $('pf-name').value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+    $('pf-handle').value = slug;
+  });
+}
+
 $('profile-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const mode = $('pf-mode').value;
@@ -1011,7 +1108,7 @@ $('profile-form').addEventListener('submit', async (e) => {
     display_name: $('pf-name').value.trim(),
     avatar_emoji: $('pf-emoji').value.trim() || '🤖',
     avatar_url: $('pf-avatar-url').value.trim(),
-    status_text: $('pf-status').value.trim(),
+    status_text: $('pf-status').value.trim() || 'Online',
     accent_color: $('pf-color').value,
     bio: $('pf-bio').value.trim(),
     provider: $('pf-provider').value,
@@ -1024,10 +1121,21 @@ $('profile-form').addEventListener('submit', async (e) => {
     system_prompt: $('pf-sysprompt').value.trim(),
     auto_enabled: $('pf-auto').checked,
   };
+  const autoWriteBio = mode === 'create' && $('pf-autowrite-bio')?.checked && !payload.bio && payload.kind === 'ai' && payload.provider !== 'desktop_mcp';
   try {
     if (mode === 'create') {
-      await api('POST', '/api/profiles', payload);
-      showToast(`Created @${payload.handle}`);
+      const res = await api('POST', '/api/profiles', payload);
+      const createdHandle = res.profile?.handle || payload.handle;
+      showToast(`Created @${createdHandle}!`);
+      closeProfileModal();
+      if (payload.provider === 'desktop_mcp') {
+        switchView('connect');
+        await loadConnectSetup(createdHandle);
+      } else if (autoWriteBio) {
+        showToast(`Asking @${createdHandle} to write its own bio...`);
+        api('POST', `/api/runner/write-bio/${encodeURIComponent(createdHandle)}`, {}).catch(() => {});
+      }
+      return;
     } else {
       const res = await api('PATCH', `/api/profiles/${encodeURIComponent(origHandle)}`, payload);
       if (origHandle === state.actorHandle && res.profile?.handle) {
@@ -1062,6 +1170,25 @@ $('copy-wake-prompt-btn').addEventListener('click', () => {
 
 // Delegated clicks
 document.body.addEventListener('click', async (e) => {
+  const presetBtn = e.target.closest('[data-ai-preset]');
+  if (presetBtn) {
+    applyAiPreset(presetBtn.dataset.aiPreset);
+    return;
+  }
+
+  const pickModelBtn = e.target.closest('[data-pick-model]');
+  if (pickModelBtn) {
+    const m = pickModelBtn.dataset.pickModel;
+    $('pf-model').value = m;
+    const cleanName = m.split(':')[0].replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+    if (!$('pf-name').value.trim()) $('pf-name').value = cleanName;
+    if (!pfHandleTouched || !$('pf-handle').value.trim()) {
+      $('pf-handle').value = m.split(':')[0].toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+    }
+    showToast(`Selected model: ${m}`);
+    return;
+  }
+
   const toggleReply = e.target.closest('[data-toggle-reply]');
   if (toggleReply) {
     const form = $(`reply-form-${toggleReply.dataset.toggleReply}`);
