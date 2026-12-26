@@ -3,9 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const childProcess = require('node:child_process');
+const { execFileSync } = childProcess;
 
 const coder = require('../src/coder');
+const db = require('../src/db');
 
 function git(args, cwd) {
   return execFileSync('git', args, {
@@ -183,15 +187,13 @@ test('pickUniqueBranchName avoids collisions with local, remote-tracking, and li
   }
 });
 
-test('cleanupWorktreeAndBranch removes worktree and deletes 0-commit unpushed branch on failure', () => {
+test('cleanupWorktreeAndBranch removes a clean worktree and deletes its empty unpushed branch on failure', () => {
   const env = createTempRepo();
   try {
     const branchName = 'agent/codex/issue-8-empty-attempt';
     const worktreePath = path.join(env.root, 'wt-empty');
 
     git(['worktree', 'add', '-b', branchName, worktreePath, env.baseRef], env.repoPath);
-    // Simulate uncommitted scratch edits left behind before CLI crashed
-    fs.writeFileSync(path.join(worktreePath, 'uncommitted.txt'), 'temp\n', 'utf8');
 
     const result = coder.cleanupWorktreeAndBranch({
       repoPath: env.repoPath,
@@ -414,4 +416,280 @@ test('parseLsRemoteHeads extracts only refs/heads branch names', () => {
     'main',
     'agent/codex/issue-8-fix',
   ]);
+});
+
+function commitFile(cwd, name, content) {
+  fs.writeFileSync(path.join(cwd, name), content);
+  git(['add', name], cwd);
+  git(['commit', '-m', `Update ${name}`], cwd);
+  return git(['rev-parse', 'HEAD'], cwd);
+}
+
+// Exercise the real queue and Git operations. Keep the CLI, job records, pushes
+// and GitHub calls local to the test, including any worktree left for recovery.
+function jobFixture(t) {
+  const { root, repoPath: origin, cleanup } = createTempRepo();
+  t.after(cleanup);
+  const repoPath = path.join(root, 'checkout');
+  git(['clone', '--no-hardlinks', origin, repoPath], root);
+  git(['config', 'user.name', 'AgentHub Test'], repoPath);
+  git(['config', 'user.email', 'test@example.com'], repoPath);
+  t.mock.method(os, 'tmpdir', () => root);
+
+  let job, runCli;
+  const project = { id: 1, name: 'Demo', local_path: repoPath, github_url: 'owner/demo' };
+  const agent = { id: 2, handle: 'codex', display_name: 'Codex', cli_command: 'codex' };
+  const env = { repoPath, origin, worktrees: [], gitCalls: [], prs: [], logs: [] };
+  t.mock.method(db, 'listCodingJobs', () => [job]);
+  t.mock.method(db, 'getProjectById', () => project);
+  t.mock.method(db, 'getProfileByHandle', () => agent);
+  t.mock.method(db, 'updateCodingJob', (id, patch) => Object.assign(job, patch));
+  t.mock.method(db, 'addRunnerLog', (...args) => env.logs.push(args.at(-1)));
+  t.mock.method(db, 'updateProject', () => project);
+  t.mock.method(db, 'listProfiles', () => []);
+  t.mock.method(db, 'getAllSettings', () => ({}));
+
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === 'git') {
+      env.gitCalls.push(args);
+      if (args[0] === 'push') return '';
+      env.beforeGit?.(args);
+      return execFileSync(command, args, options);
+    }
+    if (args[0] === 'issue') return '{}';
+    assert.deepEqual(args.slice(0, 2), ['pr', 'create']);
+    env.prs.push(args);
+    return 'https://example.com/pull/1';
+  });
+  t.mock.method(childProcess, 'spawn', (command, args, { cwd }) => {
+    env.worktrees.push(cwd);
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { env.killed = true; },
+    });
+    const code = runCli(cwd);
+    if (code !== null) {
+      queueMicrotask(() => {
+        child.stdout.write('CLI output');
+        child.emit('close', code ?? 0);
+      });
+    }
+    return child;
+  });
+  env.run = async (cli, id = 1) => {
+    job = { id, project_id: 1, agent_handle: 'codex', issue_number: 10, title: 'Fix', status: 'queued' };
+    runCli = cli;
+    await coder.processQueue();
+    return job;
+  };
+  return env;
+}
+
+test('a behind checkout uses the fetched default branch and pins the commit even when the ref moves', async (t) => {
+  const env = jobFixture(t);
+  const { repoPath, origin } = env;
+  const oldHead = git(['rev-parse', 'HEAD'], repoPath);
+  const fetched = commitFile(origin, 'remote.txt', 'new upstream work');
+  const fetchHead = path.join(repoPath, '.git', 'FETCH_HEAD');
+  fs.writeFileSync(fetchHead, 'unrelated fetch');
+  const job = await env.run((cwd) => {
+    assert.equal(git(['rev-parse', 'HEAD'], cwd), fetched);
+    assert.equal(fs.readFileSync(path.join(cwd, 'remote.txt'), 'utf8'), 'new upstream work');
+    const tip = commitFile(cwd, 'fix.js', 'fix');
+    git(['update-ref', 'refs/remotes/origin/main', tip], repoPath);
+  });
+
+  assert.equal(job.status, 'pr_opened', job.log_summary);
+  assert.equal(env.prs[0][env.prs[0].indexOf('--base') + 1], 'main');
+  assert.equal(git(['rev-parse', `${job.branch_name}^`], repoPath), fetched);
+  assert.equal(git(['rev-parse', 'HEAD'], repoPath), oldHead);
+  assert.equal(git(['branch', '--show-current'], repoPath), 'main');
+  assert.equal(git(['status', '--porcelain'], repoPath), '');
+  assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'unrelated fetch');
+  assert.equal(fs.existsSync(env.worktrees[0]), false);
+  assert.equal(job.worktree_path, '');
+});
+
+test('a divergent dirty checkout and stale origin/HEAD do not affect the job or PR target', async (t) => {
+  const env = jobFixture(t);
+  const { repoPath, origin } = env;
+  const local = commitFile(repoPath, 'private.txt', 'local commit');
+  fs.writeFileSync(path.join(repoPath, 'README.md'), 'staged work');
+  git(['add', 'README.md'], repoPath);
+  fs.writeFileSync(path.join(repoPath, 'README.md'), 'unstaged work');
+  fs.writeFileSync(path.join(repoPath, 'draft.txt'), 'untracked work');
+  const index = git(['write-tree'], repoPath);
+  git(['branch', '-m', 'release/current'], origin);
+  const fetched = commitFile(origin, 'release.txt', 'upstream commit');
+
+  const job = await env.run((cwd) => {
+    assert.equal(fs.existsSync(path.join(cwd, 'private.txt')), false);
+    fs.writeFileSync(path.join(cwd, 'fix.js'), 'agent work');
+  });
+  assert.equal(job.status, 'pr_opened', job.log_summary);
+  assert.equal(env.prs[0][env.prs[0].indexOf('--base') + 1], 'release/current');
+  assert.equal(git(['rev-parse', `${job.branch_name}^`], repoPath), fetched);
+  assert.equal(git(['rev-parse', 'HEAD'], repoPath), local);
+  assert.equal(git(['branch', '--show-current'], repoPath), 'main');
+  assert.equal(git(['write-tree'], repoPath), index);
+  assert.equal(fs.readFileSync(path.join(repoPath, 'README.md'), 'utf8'), 'unstaged work');
+  assert.equal(fs.readFileSync(path.join(repoPath, 'draft.txt'), 'utf8'), 'untracked work');
+});
+
+test('fetch failure with a cached origin/main and unresolved remote HEAD both stop before creating a branch', async (t) => {
+  const env = jobFixture(t);
+  const { repoPath, origin } = env;
+  const head = git(['rev-parse', 'HEAD'], repoPath);
+  fs.writeFileSync(path.join(repoPath, 'draft.txt'), 'local work');
+  env.beforeGit = (args) => {
+    // The branch disappears after Git has advertised the remote default.
+    if (args[0] === 'fetch') git(['update-ref', '-d', 'refs/heads/main'], origin);
+  };
+  const failed = await env.run(() => {});
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.log_summary, /Failed to fetch origin\/main: .+/);
+  assert.equal(failed.worktree_path, '');
+  assert.equal(git(['rev-parse', 'origin/main'], repoPath), head);
+
+  const missing = await env.run(() => {}, 2);
+  assert.equal(missing.status, 'failed');
+  assert.match(missing.log_summary, /Failed to resolve the default branch from origin/);
+  assert.equal(env.gitCalls.some(([cmd]) => cmd === 'worktree' || cmd === 'push'), false);
+  assert.equal(env.worktrees.length, 0);
+  assert.equal(env.prs.length, 0);
+  assert.equal(git(['branch', '--format=%(refname:short)'], repoPath), 'main');
+  assert.equal(git(['rev-parse', 'HEAD'], repoPath), head);
+  assert.equal(fs.readFileSync(path.join(repoPath, 'draft.txt'), 'utf8'), 'local work');
+});
+
+test('a fetched ref that cannot be resolved never falls back to local HEAD', async (t) => {
+  const env = jobFixture(t);
+  env.beforeGit = ([cmd]) => {
+    if (cmd === 'rev-parse') git(['update-ref', '-d', 'refs/remotes/origin/main'], env.repoPath);
+  };
+  const job = await env.run(() => {});
+  assert.equal(job.status, 'failed');
+  assert.match(job.log_summary, /Failed to resolve the fetched commit for origin\/main/);
+  assert.equal(env.worktrees.length, 0);
+  assert.equal(job.worktree_path, '');
+});
+
+test('fetch errors identify the failed operation without logging credentials from the URL', async (t) => {
+  const env = jobFixture(t);
+  env.beforeGit = ([cmd]) => {
+    if (cmd === 'fetch') throw new Error('Cannot access https://user:secret@example.com/demo.git');
+  };
+  const job = await env.run(() => {});
+  assert.equal(job.status, 'failed');
+  for (const message of [job.log_summary, env.logs.at(-1)]) {
+    assert.match(message, /Failed to fetch origin\/main: Cannot access .*example\.com/);
+    assert.doesNotMatch(message, /user:secret/);
+  }
+});
+
+test('an empty job stays empty when the tracking branch moves and cleanup uses the pinned SHA', async (t) => {
+  const env = jobFixture(t);
+  const oldHead = git(['rev-parse', 'HEAD'], env.repoPath);
+  commitFile(env.origin, 'remote.txt', 'new work');
+  const job = await env.run(() => {
+    git(['update-ref', 'refs/remotes/origin/main', oldHead], env.repoPath);
+  });
+  assert.equal(job.status, 'failed');
+  assert.match(job.log_summary, /without making any code changes/);
+  assert.equal(localBranchExists(env.repoPath, job.branch_name), false);
+  assert.equal(fs.existsSync(env.worktrees[0]), false);
+  assert.equal(job.worktree_path, '');
+  assert.equal(env.gitCalls.some(([cmd]) => cmd === 'push'), false);
+});
+
+function assertRecovery(env, job) {
+  assert.equal(job.status, 'failed');
+  assert.equal(job.worktree_path, env.worktrees.at(-1));
+  assert.equal(git(['branch', '--show-current'], job.worktree_path), job.branch_name);
+  for (const message of [job.log_summary, env.logs.at(-1)]) {
+    assert.match(message, /preserved for recovery/);
+    assert.ok(message.includes(job.worktree_path));
+    assert.ok(message.includes(job.branch_name));
+  }
+  assert.equal(env.gitCalls.some(([cmd]) => cmd === 'push'), false);
+  assert.equal(env.prs.length, 0);
+}
+
+test('a CLI failure with stdout preserves staged and unstaged work, and a retry uses a fresh branch and base', async (t) => {
+  const env = jobFixture(t);
+  const failed = await env.run((cwd) => {
+    fs.writeFileSync(path.join(cwd, 'README.md'), 'staged');
+    git(['add', 'README.md'], cwd);
+    fs.writeFileSync(path.join(cwd, 'README.md'), 'unstaged');
+    return 1;
+  });
+  assertRecovery(env, failed);
+  assert.match(failed.log_summary, /CLI exited with code 1/);
+  const nextBase = commitFile(env.origin, 'next.txt', 'latest upstream');
+  const retry = await env.run((cwd) => {
+    fs.writeFileSync(path.join(cwd, 'fix.js'), 'retry work');
+  }, 2);
+  assert.equal(retry.status, 'pr_opened', retry.log_summary);
+  assert.equal(retry.branch_name, `${failed.branch_name}-job-2`);
+  assert.equal(git(['rev-parse', `${retry.branch_name}^`], env.repoPath), nextBase);
+  assert.equal(git(['show', ':README.md'], failed.worktree_path), 'staged');
+  assert.equal(fs.readFileSync(path.join(failed.worktree_path, 'README.md'), 'utf8'), 'unstaged');
+  assert.equal(git(['branch', '--show-current'], failed.worktree_path), failed.branch_name);
+});
+
+test('timeout preserves untracked-only work even when status.showUntrackedFiles is disabled', async (t) => {
+  const env = jobFixture(t);
+  git(['config', 'status.showUntrackedFiles', 'no'], env.repoPath);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = env.run((cwd) => {
+    fs.writeFileSync(path.join(cwd, 'uncommitted.txt'), 'recover me');
+    return null; // Simulate a CLI that never exits.
+  });
+  t.mock.timers.tick(600000);
+  const job = await pending;
+  assert.equal(env.killed, true);
+  assertRecovery(env, job);
+  assert.match(job.log_summary, /timed out/);
+  assert.equal(fs.readFileSync(path.join(job.worktree_path, 'uncommitted.txt'), 'utf8'), 'recover me');
+});
+
+test('a commit failure after git add keeps the staged files and the original failure message', async (t) => {
+  const env = jobFixture(t);
+  env.beforeGit = ([cmd]) => {
+    if (cmd === 'commit') throw new Error('Commit rejected by hook');
+  };
+  const job = await env.run((cwd) => {
+    fs.writeFileSync(path.join(cwd, 'partial.txt'), 'staged by AgentHub');
+  });
+  assertRecovery(env, job);
+  assert.match(job.log_summary, /Commit rejected by hook/);
+  assert.equal(git(['show', ':partial.txt'], job.worktree_path), 'staged by AgentHub');
+});
+
+test('cleanup preserves a worktree if status fails or edits arrive during removal', (t) => {
+  const { root, repoPath, baseRef, cleanup } = createTempRepo();
+  t.after(cleanup);
+  const branchName = 'agent/codex/issue-10-race';
+  const worktreePath = path.join(root, 'worktree');
+  git(['worktree', 'add', '-b', branchName, worktreePath, baseRef], repoPath);
+  const options = { repoPath, worktreePath, branchName, baseRef, worktreeCreated: true, branchCreated: true };
+  const unknown = coder.cleanupWorktreeAndBranch({
+    ...options,
+    runGit() { throw new Error('status unavailable'); },
+  });
+  assert.equal(unknown.reason, 'worktree_status_failed');
+  assert.equal(unknown.worktreePath, worktreePath);
+
+  const file = path.join(worktreePath, 'late.txt');
+  const raced = coder.cleanupWorktreeAndBranch({
+    ...options,
+    runGit(args, cwd) {
+      if (args[0] === 'worktree' && args[1] === 'remove') fs.writeFileSync(file, 'late work');
+      return git(args, cwd);
+    },
+  });
+  assert.equal(raced.reason, 'worktree_remove_failed');
+  assert.equal(raced.worktreePath, worktreePath);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'late work');
+  assert.equal(localBranchExists(repoPath, branchName), true);
 });

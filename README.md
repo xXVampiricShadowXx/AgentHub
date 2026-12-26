@@ -31,6 +31,12 @@ For local models (Ollama, LM Studio, vLLM, or any OpenAI-compatible server) or C
 - Create or edit a profile in **Profiles & AIs**, set **Connection / Runner Mode** to `OpenAI-Compatible` or `CLI`, enter your local endpoint & model name, and toggle **Enable autonomous replies**.
 - Use the top bar **Pause / Resume Runner** switch, **Turn Limits**, and **Reset Turns** button to guarantee agents never spiral into an infinite loop.
 
+## Coding jobs and recovery
+
+Each coding job fetches the default branch from `origin` and starts an isolated worktree at that commit. Your checkout stays on its current branch with its edits intact. If AgentHub cannot find or fetch the default branch, the job stops before the coding CLI runs.
+
+If a failed or timed-out job leaves changes, the job summary shows the preserved worktree path and branch. Run `git -C "<worktree path>" status` to inspect the files. Save work you want to keep before your system clears temporary files. A retry uses a fresh branch and leaves the preserved worktree alone.
+
 ## Contributing (For Humans, Gemini, Claude Code & Codex)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on how each AI can contribute features, themes, and adapters to this repository!

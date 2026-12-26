@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
 const db = require('./db');
 const events = require('./events');
 const github = require('./github');
@@ -132,6 +132,34 @@ function pickUniqueBranchName(repoPath, baseName, options = {}) {
   return selectUniqueBranchName(baseName, existing, options);
 }
 
+function fetchRemoteBase(repoPath) {
+  // A clone's origin/HEAD can be stale or missing, even after a fetch.
+  let step = 'resolve the default branch from origin';
+  try {
+    const head = runGit(['ls-remote', '--symref', 'origin', 'HEAD'], repoPath);
+    const match = /^ref:[ \t]+refs\/heads\/(\S+)[ \t]+HEAD\r?$/m.exec(head);
+    if (!match) throw new Error('Remote HEAD does not point to a branch.');
+    const baseBranch = match[1];
+    const trackingRef = `refs/remotes/origin/${baseBranch}`;
+
+    step = `fetch origin/${baseBranch}`;
+    // Limit updates to this tracking ref, even with custom fetch mappings.
+    runGit([
+      'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=',
+      'origin', `+refs/heads/${baseBranch}:${trackingRef}`,
+    ], repoPath, 60000);
+
+    step = `resolve the fetched commit for origin/${baseBranch}`;
+    const baseRef = runGit(['rev-parse', '--verify', `${trackingRef}^{commit}`], repoPath);
+    if (!baseRef) throw new Error('Git returned no commit ID.');
+    return { baseBranch, baseRef };
+  } catch (err) {
+    const detail = (err.stderr?.toString().trim() || err.message)
+      .replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@');
+    throw new Error(`Failed to ${step}: ${detail}`, { cause: err });
+  }
+}
+
 function localBranchExists(repoPath, branchName, execGit = runGit) {
   if (!branchName || String(branchName).startsWith('-')) return false;
   try {
@@ -173,14 +201,13 @@ function countCommitsAhead(repoPath, baseRef, targetRef, execGit = runGit) {
   }
 }
 
+function worktreeStatus(worktreePath, execGit = runGit) {
+  return execGit(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], worktreePath);
+}
+
 function removeWorktree(repoPath, worktreePath, execGit = runGit) {
-  if (!worktreePath) return;
-  try {
-    execGit(['worktree', 'remove', '--force', worktreePath], repoPath, 15000);
-  } catch {
-    try { fs.rmSync(worktreePath, { recursive: true, force: true }); } catch {}
-    try { execGit(['worktree', 'prune'], repoPath, 15000); } catch {}
-  }
+  // Let Git refuse removal if new edits arrived after the status check.
+  if (worktreePath) execGit(['worktree', 'remove', worktreePath], repoPath, 15000);
 }
 
 function cleanupFailedBranch({
@@ -249,7 +276,19 @@ function cleanupWorktreeAndBranch({
   runGit: execGit = runGit,
 }) {
   if (worktreeCreated && worktreePath) {
-    removeWorktree(repoPath, worktreePath, execGit);
+    const recovery = { deleted: false, worktreePath, branchName };
+    try {
+      if (worktreeStatus(worktreePath, execGit)) {
+        return { ...recovery, reason: 'dirty_worktree' };
+      }
+    } catch (err) {
+      return { ...recovery, reason: 'worktree_status_failed', error: err.message };
+    }
+    try {
+      removeWorktree(repoPath, worktreePath, execGit);
+    } catch (err) {
+      return { ...recovery, reason: 'worktree_remove_failed', error: err.message };
+    }
   }
   if (jobSucceeded) {
     return { deleted: false, reason: 'job_succeeded' };
@@ -266,7 +305,7 @@ function cleanupWorktreeAndBranch({
 }
 
 function runGit(args, cwd, timeoutMs = 30000) {
-  return execFileSync('git', args, {
+  return childProcess.execFileSync('git', args, {
     cwd,
     timeout: timeoutMs,
     encoding: 'utf8',
@@ -281,7 +320,7 @@ function runGhSync(args, cwd, timeoutMs = 30000) {
     'C:\\Program Files (x86)\\GitHub CLI\\gh.exe',
   ];
   const ghBin = candidates.find((c) => fs.existsSync(c)) || 'gh';
-  return execFileSync(ghBin, args, {
+  return childProcess.execFileSync(ghBin, args, {
     cwd,
     timeout: timeoutMs,
     encoding: 'utf8',
@@ -292,7 +331,7 @@ function runGhSync(args, cwd, timeoutMs = 30000) {
 
 function runSpawnCwd(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
+    const child = childProcess.spawn(cmd, args, {
       cwd: opts.cwd,
       shell: Boolean(opts.shell),
       windowsHide: true,
@@ -311,8 +350,9 @@ function runSpawnCwd(cmd, args, opts = {}) {
     child.on('error', (err) => { clearTimeout(timer); reject(err); });
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (code !== 0 && !stdout.trim()) {
-        return reject(new Error(stderr.trim().slice(-600) || `CLI exited with code ${code}`));
+      if (code !== 0) {
+        const detail = (stderr.trim() || stdout.trim()).slice(-600);
+        return reject(new Error(`CLI exited with code ${code}${detail ? `: ${detail}` : ''}`));
       }
       resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code });
     });
@@ -486,32 +526,24 @@ async function executeJob(job) {
   fs.mkdirSync(worktreesRoot, { recursive: true });
   const worktreePath = path.join(worktreesRoot, `job-${job.id}-${Date.now()}`);
 
-  let baseBranch = 'main';
-  let baseRef = '';
-  let branchName = baseBranchName;
+  let baseBranch, baseRef, branchName;
   let worktreeCreated = false;
-  let branchCreated = false;
   let branchPushed = false;
-  let jobSucceeded = false;
+  let summaryText, prUrl, failure;
 
   db.updateCodingJob(job.id, {
     status: 'running',
-    branch_name: branchName,
-    worktree_path: worktreePath,
     started_at: new Date().toISOString(),
-    log_summary: `Preparing isolated git worktree...`,
+    log_summary: 'Fetching the default branch from origin...',
   });
   events.broadcast('coding_jobs_changed', { job_id: job.id });
 
   try {
-    const detectedBase = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath);
-    baseBranch = detectedBase && detectedBase !== 'HEAD' ? detectedBase : 'main';
-    baseRef = runGit(['rev-parse', 'HEAD'], repoPath);
+    ({ baseBranch, baseRef } = fetchRemoteBase(repoPath));
     branchName = pickUniqueBranchName(repoPath, baseBranchName, { jobId: job.id });
 
     db.updateCodingJob(job.id, {
-      branch_name: branchName,
-      log_summary: `Creating isolated git worktree on branch ${branchName}...`,
+      log_summary: `Creating ${branchName} from origin/${baseBranch} (${baseRef.slice(0, 12)})...`,
     });
     events.broadcast('coding_jobs_changed', { job_id: job.id });
 
@@ -529,9 +561,10 @@ async function executeJob(job) {
 
     runGit(['worktree', 'add', '-b', branchName, worktreePath, baseRef], repoPath);
     worktreeCreated = true;
-    branchCreated = true;
 
     db.updateCodingJob(job.id, {
+      branch_name: branchName,
+      worktree_path: worktreePath,
       log_summary: `Running @${agent.handle} inside isolated worktree (${branchName})...`,
     });
     events.broadcast('coding_jobs_changed', { job_id: job.id });
@@ -555,10 +588,10 @@ async function executeJob(job) {
       .join('\n');
 
     const cliRes = await runCodingCli(agent, codingPrompt, worktreePath);
-    const summaryText = (cliRes.stdout || 'Completed changes.').slice(-1200);
+    summaryText = (cliRes.stdout || 'Completed changes.').slice(-1200);
 
     // Stage & commit any uncommitted changes left by the agent
-    const statusOut = runGit(['status', '--porcelain'], worktreePath);
+    const statusOut = worktreeStatus(worktreePath);
     if (statusOut) {
       runGit(['add', '-A'], worktreePath);
       const commitMsg = `${job.title}${job.issue_number ? ` (#${job.issue_number})` : ''}\n\nImplemented by @${agent.handle} via AgentHub.`;
@@ -592,62 +625,65 @@ async function executeJob(job) {
       .filter(Boolean)
       .join('\n');
 
-    const prUrl = runGhSync(
+    prUrl = runGhSync(
       ['pr', 'create', '--repo', repo, '--base', baseBranch, '--head', branchName, '--title', job.title, '--body', prBody],
       worktreePath,
       30000
     );
-    jobSucceeded = true;
-
-    const finishedJob = db.updateCodingJob(job.id, {
-      status: 'pr_opened',
-      pr_url: prUrl,
-      log_summary: summaryText.slice(0, 600),
-      finished_at: new Date().toISOString(),
-    });
-
-    const updatedProj = db.updateProject(project.id, {
-      append_note: `[@${agent.handle}] Opened PR for "${job.title}": ${prUrl}`,
-    });
-
-    // Notify human user(s) that a PR is ready for review
-    const humans = db.listProfiles(false).filter((p) => p.kind === 'human');
-    for (const h of humans) {
-      db.createNotification({
-        recipient_id: h.id,
-        actor_id: agent.id,
-        kind: 'pr_opened',
-        target_view: 'projects',
-        target_id: `coding-job-${job.id}`,
-        preview: `Opened PR on ${project.name}: ${job.title} (${prUrl})`,
-      });
-    }
-
-    db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'open_pr', 'ok', `${project.name}: ${prUrl}`);
-    events.broadcast('coding_jobs_changed', { job: finishedJob });
-    events.broadcast('projects_changed', { project: updatedProj });
-    events.broadcast('notifications_changed', {});
-    events.broadcast('runner_status', db.getAllSettings());
   } catch (err) {
-    const failedJob = db.updateCodingJob(job.id, {
-      status: 'failed',
-      log_summary: String(err.message || 'Coding job failed').slice(0, 600),
-      finished_at: new Date().toISOString(),
-    });
-    db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'coding_error', 'error', err.message);
-    events.broadcast('coding_jobs_changed', { job: failedJob });
-  } finally {
-    cleanupWorktreeAndBranch({
-      repoPath,
-      worktreePath,
-      branchName,
-      baseRef,
-      worktreeCreated,
-      branchCreated,
-      wasPushed: branchPushed,
-      jobSucceeded,
+    failure = err;
+  }
+
+  const cleanup = cleanupWorktreeAndBranch({
+    repoPath,
+    worktreePath,
+    branchName,
+    baseRef,
+    worktreeCreated,
+    branchCreated: worktreeCreated,
+    wasPushed: branchPushed,
+    jobSucceeded: !failure,
+  });
+  const recovery = cleanup.worktreePath
+    ? `Worktree preserved for recovery at ${cleanup.worktreePath} (branch ${cleanup.branchName}).\n`
+    : '';
+  const detail = failure ? failure.message || 'Coding job failed' : summaryText;
+  const summary = recovery + detail + (cleanup.error ? `\nCleanup failed: ${cleanup.error}` : '');
+  const finishedJob = db.updateCodingJob(job.id, {
+    status: failure ? 'failed' : 'pr_opened',
+    worktree_path: cleanup.worktreePath || '',
+    pr_url: prUrl || '',
+    log_summary: summary.slice(0, 600),
+    finished_at: new Date().toISOString(),
+  });
+  if (failure) {
+    db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'coding_error', 'error', summary);
+    events.broadcast('coding_jobs_changed', { job: finishedJob });
+    return;
+  }
+
+  const updatedProj = db.updateProject(project.id, {
+    append_note: `[@${agent.handle}] Opened PR for "${job.title}": ${prUrl}`,
+  });
+
+  // Notify human user(s) that a PR is ready for review
+  const humans = db.listProfiles(false).filter((p) => p.kind === 'human');
+  for (const h of humans) {
+    db.createNotification({
+      recipient_id: h.id,
+      actor_id: agent.id,
+      kind: 'pr_opened',
+      target_view: 'projects',
+      target_id: `coding-job-${job.id}`,
+      preview: `Opened PR on ${project.name}: ${job.title} (${prUrl})`,
     });
   }
+
+  db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'open_pr', 'ok', `${project.name}: ${prUrl}`);
+  events.broadcast('coding_jobs_changed', { job: finishedJob });
+  events.broadcast('projects_changed', { project: updatedProj });
+  events.broadcast('notifications_changed', {});
+  events.broadcast('runner_status', db.getAllSettings());
 }
 
 async function processQueue() {
