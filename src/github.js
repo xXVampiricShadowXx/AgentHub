@@ -164,6 +164,82 @@ async function listUserRepos(limit = 50) {
   }));
 }
 
+const prFeedbackCache = new Map();
+
+function findGhBin() {
+  const candidates = [
+    'C:\\Program Files\\GitHub CLI\\gh.exe',
+    'C:\\Program Files (x86)\\GitHub CLI\\gh.exe',
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || 'gh';
+}
+
+function listOpenPrsWithFeedbackSync(project, limit = 5) {
+  const repo = resolveRepoForProject(project);
+  if (!repo) return [];
+  const cacheKey = `${repo}:${limit}`;
+  const cached = prFeedbackCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 60000) return cached.prs;
+
+  try {
+    const cleanPath = stripQuotes(project.local_path);
+    const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
+    const raw = execFileSync(
+      findGhBin(),
+      ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
+      { cwd, timeout: 6000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    ).trim();
+    const prs = (raw ? JSON.parse(raw) : []).map((pr) => {
+      const feedback = [];
+      for (const r of (pr.reviews || []).slice(-4)) {
+        const body = String(r.body || '').replace(/\s+/g, ' ').trim();
+        if (!body && !r.state) continue;
+        feedback.push({
+          kind: 'review',
+          state: r.state || '',
+          author: r.author?.login || 'reviewer',
+          body: body.slice(0, 260),
+        });
+      }
+      for (const c of (pr.comments || []).slice(-4)) {
+        const body = String(c.body || '').replace(/\s+/g, ' ').trim();
+        if (!body) continue;
+        feedback.push({
+          kind: 'comment',
+          state: '',
+          author: c.author?.login || 'commenter',
+          body: body.slice(0, 260),
+        });
+      }
+      return {
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        headRefName: pr.headRefName || '',
+        reviewDecision: pr.reviewDecision || '',
+        feedback: feedback.slice(-5),
+      };
+    });
+    prFeedbackCache.set(cacheKey, { ts: Date.now(), prs });
+    return prs;
+  } catch {
+    return cached ? cached.prs : [];
+  }
+}
+
+function formatPrFeedbackLines(prs) {
+  if (!prs || !prs.length) return '';
+  return prs
+    .map((pr) => {
+      const head = `    - PR #${pr.number} [${pr.reviewDecision || 'OPEN'}] (${pr.headRefName}): ${pr.title}`;
+      const fb = (pr.feedback || [])
+        .map((f) => `      * ${f.kind}${f.state ? ` (${f.state})` : ''} by @${f.author}: ${f.body || '(no comment text)'}`)
+        .join('\n');
+      return fb ? `${head}\n${fb}` : head;
+    })
+    .join('\n');
+}
+
 module.exports = {
   stripQuotes,
   parseOwnerRepo,
@@ -171,4 +247,6 @@ module.exports = {
   createGitHubIssue,
   listGitHubIssues,
   listUserRepos,
+  listOpenPrsWithFeedbackSync,
+  formatPrFeedbackLines,
 };

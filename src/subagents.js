@@ -179,10 +179,13 @@ async function executeSubagent(run) {
   events.broadcast('subagents_changed', { run_id: run.id });
 
   try {
+    const openPrs = project ? github.listOpenPrsWithFeedbackSync(project, 4) : [];
+    const prFeedback = github.formatPrFeedbackLines(openPrs);
     const prompt = [
       `You are a focused specialist subagent ("${run.role}") spawned by @${agent.handle} (${agent.display_name}) inside AgentHub.`,
       project ? `PROJECT: ${project.name}${project.github_url ? ` (${project.github_url})` : ''}` : '',
       cleanPath && fs.existsSync(cleanPath) ? `WORKING DIRECTORY (read-only inspection): ${cleanPath}` : '',
+      prFeedback ? `OPEN GITHUB PRs & REVIEW COMMENTS:\n${prFeedback}` : '',
       ``,
       `TASK:`,
       run.task,

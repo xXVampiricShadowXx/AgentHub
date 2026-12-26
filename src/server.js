@@ -174,6 +174,14 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, { project });
   }
 
+  const projPrsMatch = pathname.match(/^\/api\/projects\/(\d+)\/prs$/);
+  if (projPrsMatch && method === 'GET') {
+    const project = db.getProjectById(Number(projPrsMatch[1]));
+    if (!project) return sendJson(res, 404, { error: 'Project not found' });
+    const limit = Number(urlObj.searchParams.get('limit') || 5);
+    return sendJson(res, 200, { prs: github.listOpenPrsWithFeedbackSync(project, limit) });
+  }
+
   const projIssuesMatch = pathname.match(/^\/api\/projects\/(\d+)\/issues$/);
   if (projIssuesMatch && method === 'GET') {
     const project = db.getProjectById(Number(projIssuesMatch[1]));

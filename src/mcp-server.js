@@ -264,6 +264,18 @@ const TOOLS = [
     },
   },
   {
+    name: 'list_github_prs',
+    description: 'List open GitHub pull requests along with their review decisions, review comments, and discussion comments for a linked project repo.',
+    inputSchema: {
+      type: 'object',
+      required: ['project_id'],
+      properties: {
+        project_id: { type: 'number' },
+        limit: { type: 'number' },
+      },
+    },
+  },
+  {
     name: 'list_coding_jobs',
     description: 'List recent and active autonomous coding jobs and PRs across projects.',
     inputSchema: {
@@ -369,6 +381,8 @@ async function handleToolCall(name, params = {}) {
       });
     case 'list_github_issues':
       return await api('GET', `/api/projects/${Number(params.project_id)}/issues?limit=${Number(params.limit || 10)}`);
+    case 'list_github_prs':
+      return await api('GET', `/api/projects/${Number(params.project_id)}/prs?limit=${Number(params.limit || 5)}`);
     case 'list_coding_jobs': {
       const q = params.project_id ? `?project_id=${Number(params.project_id)}` : '';
       return await api('GET', `/api/coding-jobs${q}`);

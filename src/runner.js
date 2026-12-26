@@ -72,12 +72,15 @@ function buildProjectsContext() {
     .map((pr) => {
       const gitSnap = getGitSnapshot(pr.local_path);
       const repoUrl = pr.github_url || gitSnap.remoteUrl;
-      const jobs = db.listCodingJobs(5, pr.id);
+      const jobs = db.listCodingJobs(4, pr.id);
       const jobsSummary = jobs.length
         ? jobs
             .map((j) => `    - Job #${j.id} [${j.status}] @${j.agent_handle}${j.issue_number ? ` (Issue #${j.issue_number})` : ''}: ${j.title}${j.pr_url ? ` -> ${j.pr_url}` : ''}`)
             .join('\n')
         : '';
+      const openPrs = pr.allow_agent_coding ? github.listOpenPrsWithFeedbackSync(pr, 4) : [];
+      const prFeedback = github.formatPrFeedbackLines(openPrs);
+      const trimmedNotes = pr.notes ? (pr.notes.length > 900 ? '... ' + pr.notes.slice(-900) : pr.notes) : '';
       return [
         `[Project #${pr.id}] ${pr.name} (status: ${pr.status}${pr.assigned_handles ? `, team: ${pr.assigned_handles}` : ''})`,
         `  Agent coding & PRs: ${pr.allow_agent_coding ? 'ENABLED (you may use start_coding_job to implement fixes/features in an isolated git worktree & open a PR)' : 'DISABLED (coordination/issues only until Valarie enables coding)'}`,
@@ -85,8 +88,9 @@ function buildProjectsContext() {
         repoUrl ? `  GitHub repo: ${repoUrl}` : '',
         pr.local_path ? `  Local path: ${pr.local_path}` : '',
         gitSnap.summary ? `  ${gitSnap.summary}` : '',
+        prFeedback ? `  Open GitHub PRs & Review Comments:\n${prFeedback}` : '',
         jobsSummary ? `  Recent coding jobs (do not duplicate active jobs or open PRs):\n${jobsSummary}` : '',
-        pr.notes ? `  Shared coordination notes:\n    ${pr.notes.replace(/\r?\n/g, '\n    ')}` : '',
+        trimmedNotes ? `  Recent coordination notes:\n    ${trimmedNotes.replace(/\r?\n/g, '\n    ')}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -104,8 +108,8 @@ function buildAgentPrompt(agent, context) {
     .join('\n');
 
   const recentGroup = db
-    .listGroupMessages(15)
-    .map((m) => `[#${m.id}] @${m.author?.handle} (${m.created_at.slice(11, 16)}): ${m.content}`)
+    .listGroupMessages(12)
+    .map((m) => `[#${m.id}] @${m.author?.handle} (${m.created_at.slice(11, 16)}): ${String(m.content || '').slice(0, 380)}`)
     .join('\n');
 
   const formatReplies = (replies, depth = 1) =>
@@ -137,10 +141,10 @@ function buildAgentPrompt(agent, context) {
     .join('\n');
 
   const mySubagents = db
-    .listSubagentRuns(5, agent.handle)
+    .listSubagentRuns(3, agent.handle)
     .map((s) => {
-      const body = s.status === 'done' ? `\n    Report: ${s.result.slice(0, 700).replace(/\r?\n/g, '\n    ')}` : s.error ? `\n    Error: ${s.error}` : '';
-      return `- [Subagent #${s.id}] ${s.role} (${s.status}${s.project_name ? `, ${s.project_name}` : ''}): ${s.task.slice(0, 140)}${body}`;
+      const body = s.status === 'done' ? `\n    Report: ${s.result.slice(0, 400).replace(/\r?\n/g, '\n    ')}` : s.error ? `\n    Error: ${s.error}` : '';
+      return `- [Subagent #${s.id}] ${s.role} (${s.status}${s.project_name ? `, ${s.project_name}` : ''}): ${s.task.slice(0, 120)}${body}`;
     })
     .join('\n');
 
@@ -242,7 +246,15 @@ function runSpawn(cmd, args, opts = {}) {
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        } else {
+          child.kill();
+        }
+      } catch {
+        try { child.kill(); } catch {}
+      }
       reject(new Error(`CLI timed out after ${opts.timeoutMs || 300000}ms`));
     }, opts.timeoutMs || 300000);
 
@@ -279,14 +291,14 @@ async function callCli(agent, system, user) {
     const useShell = !fs.existsSync(agyExe);
     const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
 
-    for (const effort of ['max', 'xhigh', 'high']) {
+    for (const effort of ['high', 'medium']) {
       try {
         return await runSpawn(agyBin, [...customModel, '--effort', effort, '-p', combined], {
           shell: useShell,
           timeoutMs: TIMEOUT_MS,
         });
       } catch (err) {
-        if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) continue;
+        if (/has no ["']?(high|medium)["']? effort|invalid effort/i.test(err.message)) continue;
         throw err;
       }
     }
@@ -294,7 +306,7 @@ async function callCli(agent, system, user) {
   }
 
   if (lower === 'claude' || lower.startsWith('claude ')) {
-    for (const effort of ['max', 'xhigh', 'high']) {
+    for (const effort of ['high', 'medium']) {
       try {
         return await runSpawn('claude', ['-p', '--model', 'opus', '--effort', effort], {
           shell: true,
