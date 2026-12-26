@@ -16,6 +16,7 @@ const state = {
   subagents: [],
   groupReplyTo: null,
   currentSetup: null,
+  pinnedFeedPostId: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -694,30 +695,177 @@ function renderNotifications() {
     .join('');
 }
 
+let feedRefreshSeq = 0;
+let feedRefreshPromise = null;
+let activeJumpSeq = 0;
+
+function mergePostIntoList(posts, post) {
+  if (!post || post.parent_id != null) return posts;
+  const idx = posts.findIndex((p) => p.id === post.id);
+  if (idx !== -1) {
+    posts[idx] = post;
+  } else {
+    posts.push(post);
+    posts.sort((a, b) => b.id - a.id);
+  }
+  return posts;
+}
+
+async function refreshFeed() {
+  const seq = ++feedRefreshSeq;
+  const task = (async () => {
+    const res = await api('GET', '/api/posts');
+    if (seq !== feedRefreshSeq) return feedRefreshPromise;
+    const posts = res.posts || [];
+    if (state.pinnedFeedPostId && !posts.some((p) => p.id === state.pinnedFeedPostId)) {
+      try {
+        const pinnedRes = await api('GET', `/api/posts/${state.pinnedFeedPostId}?root=1`);
+        if (seq !== feedRefreshSeq) return feedRefreshPromise;
+        if (pinnedRes?.post) mergePostIntoList(posts, pinnedRes.post);
+      } catch {
+        state.pinnedFeedPostId = null;
+      }
+    }
+    state.posts = posts;
+    renderFeed();
+    return state.posts;
+  })();
+  feedRefreshPromise = task;
+  return task;
+}
+
+function parseFeedTargetId(domId) {
+  const match = String(domId || '').trim().match(/^(?:post|reply)-(\d+)$/);
+  return match ? Number(match[1]) : null;
+}
+
+function resolveFeedJumpTargets(n) {
+  const replyNum = Number(n?.target_reply_id);
+  const replyId = Number.isInteger(replyNum) && replyNum > 0 ? replyNum : null;
+  const rootNum = Number(n?.target_post_id);
+  const rootPostId = Number.isInteger(rootNum) && rootNum > 0 ? rootNum : null;
+  const primaryId = n?.target_id || (replyId ? `reply-${replyId}` : rootPostId ? `post-${rootPostId}` : '');
+  const rawFallbackId = n?.target_extra || (rootPostId ? `post-${rootPostId}` : '');
+  const fallbackId = rawFallbackId && rawFallbackId !== primaryId ? rawFallbackId : '';
+  const fetchCandidates = [];
+  const pushCandidate = (id) => {
+    if (Number.isInteger(id) && id > 0 && !fetchCandidates.includes(id)) {
+      fetchCandidates.push(id);
+    }
+  };
+  pushCandidate(rootPostId);
+  pushCandidate(replyId);
+  pushCandidate(parseFeedTargetId(primaryId));
+  pushCandidate(parseFeedTargetId(fallbackId));
+  return { primaryId, fallbackId, fetchCandidates };
+}
+
+function waitForRender() {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function expandAncestorThreads(el) {
+  let cur = el?.parentElement;
+  while (cur) {
+    if (cur.tagName === 'DETAILS') cur.open = true;
+    cur = cur.parentElement;
+  }
+}
+
+function highlightJumpTarget(el) {
+  if (!el) return;
+  if (el._jumpHighlightTimer) clearTimeout(el._jumpHighlightTimer);
+  el.classList.remove('jump-highlight');
+  void el.offsetWidth;
+  el.classList.add('jump-highlight');
+  el._jumpHighlightTimer = setTimeout(() => {
+    el.classList.remove('jump-highlight');
+    el._jumpHighlightTimer = null;
+  }, 2200);
+}
+
+async function ensureFeedNotificationTarget(n, jumpSeq) {
+  const { primaryId, fallbackId, fetchCandidates } = resolveFeedJumpTargets(n);
+  let resolvedFallbackId = fallbackId;
+
+  const findPrimary = () => (primaryId ? document.getElementById(primaryId) : null);
+  const findFallback = () => (resolvedFallbackId ? document.getElementById(resolvedFallbackId) : null);
+
+  if (!findPrimary()) {
+    try {
+      await refreshFeed();
+    } catch {}
+    if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+  }
+
+  if (!findPrimary() && !findFallback()) {
+    for (const candidateId of fetchCandidates) {
+      try {
+        const res = await api('GET', `/api/posts/${candidateId}?root=1`);
+        if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+        if (res?.post && res.post.parent_id == null) {
+          state.pinnedFeedPostId = res.post.id;
+          resolvedFallbackId = `post-${res.post.id}`;
+          mergePostIntoList(state.posts, res.post);
+          renderFeed();
+          break;
+        }
+      } catch {}
+    }
+  }
+
+  await waitForRender();
+  if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+  return findPrimary() || findFallback();
+}
+
 async function jumpToNotification(n) {
   if (!n) return;
+  const jumpSeq = ++activeJumpSeq;
   if (!n.read_at) {
     api('POST', `/api/notifications/${n.id}/read`, {}).catch(() => {});
     n.read_at = new Date().toISOString();
     state.unreadNotifications = Math.max(0, state.unreadNotifications - 1);
     renderNotifications();
   }
-  switchView(n.target_view || 'feed');
-  if (n.target_view === 'dms' && n.target_extra) {
-    state.activeDmTarget = n.target_extra;
-    renderDmContacts();
-    await loadDmThread();
-  }
-  setTimeout(() => {
-    const el = (n.target_id && document.getElementById(n.target_id)) || (n.target_extra && document.getElementById(n.target_extra));
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.classList.remove('jump-highlight');
-      void el.offsetWidth;
-      el.classList.add('jump-highlight');
-      setTimeout(() => el.classList.remove('jump-highlight'), 2200);
+  const targetView = n.target_view || 'feed';
+  switchView(targetView);
+
+  let el = null;
+  if (targetView === 'feed') {
+    el = await ensureFeedNotificationTarget(n, jumpSeq);
+  } else {
+    if (targetView === 'dms' && n.target_extra) {
+      state.activeDmTarget = n.target_extra;
+      renderDmContacts();
+      await loadDmThread();
+    } else if (targetView === 'group' && n.target_id && !document.getElementById(n.target_id)) {
+      try {
+        const g = await api('GET', '/api/group');
+        if (jumpSeq !== activeJumpSeq || state.activeView !== targetView) return;
+        state.groupMessages = g.messages || [];
+        renderGroupChat();
+      } catch {}
     }
-  }, 120);
+    if (jumpSeq !== activeJumpSeq || state.activeView !== targetView) return;
+    await waitForRender();
+    if (jumpSeq !== activeJumpSeq || state.activeView !== targetView) return;
+    el = (n.target_id && document.getElementById(n.target_id)) || (n.target_extra && document.getElementById(n.target_extra));
+  }
+
+  if (jumpSeq !== activeJumpSeq || state.activeView !== targetView) return;
+  if (el) {
+    expandAncestorThreads(el);
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    highlightJumpTarget(el);
+  } else if (targetView === 'feed') {
+    showToast('Could not find that post or reply in the feed.');
+  }
 }
 
 function renderAll() {
@@ -803,15 +951,11 @@ function connectSSE() {
     $('live-pill').textContent = '○ Reconnecting...';
     $('live-pill').className = 'pill pill-paused';
   };
-  es.addEventListener('post_created', async () => {
-    const res = await api('GET', '/api/posts');
-    state.posts = res.posts || [];
-    renderFeed();
+  es.addEventListener('post_created', () => {
+    refreshFeed().catch(() => {});
   });
-  es.addEventListener('post_updated', async () => {
-    const res = await api('GET', '/api/posts');
-    state.posts = res.posts || [];
-    renderFeed();
+  es.addEventListener('post_updated', () => {
+    refreshFeed().catch(() => {});
   });
   es.addEventListener('group_message', (e) => {
     const msg = JSON.parse(e.data);

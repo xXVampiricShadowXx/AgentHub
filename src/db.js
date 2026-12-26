@@ -4,9 +4,13 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'agenthub.db');
+const DB_PATH = process.env.AGENTHUB_DB_PATH
+  ? (process.env.AGENTHUB_DB_PATH === ':memory:' ? ':memory:' : path.resolve(process.env.AGENTHUB_DB_PATH))
+  : path.join(DATA_DIR, 'agenthub.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+if (DB_PATH !== ':memory:') {
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+}
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
@@ -533,13 +537,99 @@ function attachPostMetadata(postRows) {
 }
 
 function getRootPostId(postId) {
-  let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(Number(postId));
-  let guard = 0;
-  while (cur && cur.parent_id && guard < 50) {
-    cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
-    guard += 1;
+  const numericId = Number(postId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return null;
+  let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(numericId);
+  if (!cur) return numericId;
+  const visited = new Set([cur.id]);
+  while (cur.parent_id && visited.size < 100) {
+    if (visited.has(cur.parent_id)) break;
+    const parent = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
+    if (!parent) break;
+    visited.add(parent.id);
+    cur = parent;
   }
-  return cur ? cur.id : Number(postId);
+  return cur.id;
+}
+
+function parseFeedDomId(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return null;
+  const prefixed = str.match(/^(post|reply)-(\d+)$/);
+  if (prefixed) return { type: prefixed[1], id: Number(prefixed[2]) };
+  const bare = str.match(/^(\d+)$/);
+  if (bare) return { type: null, id: Number(bare[1]) };
+  return null;
+}
+
+function buildFeedNotificationTarget(postId) {
+  const numericId = Number(postId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    return { target_id: '', target_extra: '', target_post_id: null, target_reply_id: null };
+  }
+  const post = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(numericId);
+  if (!post) {
+    return { target_id: `post-${numericId}`, target_extra: '', target_post_id: numericId, target_reply_id: null };
+  }
+  if (post.parent_id) {
+    const rootId = getRootPostId(post.id) || post.parent_id;
+    return {
+      target_id: `reply-${post.id}`,
+      target_extra: `post-${rootId}`,
+      target_post_id: rootId,
+      target_reply_id: post.id,
+    };
+  }
+  return {
+    target_id: `post-${post.id}`,
+    target_extra: '',
+    target_post_id: post.id,
+    target_reply_id: null,
+  };
+}
+
+function resolveFeedNotificationTarget(notification) {
+  const rawTargetId = String(notification?.target_id || '');
+  const rawTargetExtra = String(notification?.target_extra || '');
+  if (notification?.target_view && notification.target_view !== 'feed') {
+    return {
+      target_id: rawTargetId,
+      target_extra: rawTargetExtra,
+      target_post_id: null,
+      target_reply_id: null,
+    };
+  }
+
+  const parsedTarget = parseFeedDomId(rawTargetId);
+  const parsedExtra = parseFeedDomId(rawTargetExtra);
+  const targetPost = parsedTarget
+    ? db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(parsedTarget.id)
+    : null;
+
+  if (targetPost) {
+    return buildFeedNotificationTarget(targetPost.id);
+  }
+
+  const extraPost = parsedExtra
+    ? db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(parsedExtra.id)
+    : null;
+
+  if (extraPost) {
+    const rootId = extraPost.parent_id ? (getRootPostId(extraPost.id) || extraPost.parent_id) : extraPost.id;
+    return {
+      target_id: rawTargetId,
+      target_extra: `post-${rootId}`,
+      target_post_id: rootId,
+      target_reply_id: parsedTarget && parsedTarget.type === 'reply' ? parsedTarget.id : null,
+    };
+  }
+
+  return {
+    target_id: rawTargetId,
+    target_extra: rawTargetExtra,
+    target_post_id: parsedExtra ? parsedExtra.id : (parsedTarget && parsedTarget.type === 'post' ? parsedTarget.id : null),
+    target_reply_id: parsedTarget && parsedTarget.type === 'reply' ? parsedTarget.id : null,
+  };
 }
 
 function attachReplyTrees(enrichedRoots) {
@@ -634,10 +724,14 @@ function listNotifications(recipientId, limit = 60) {
     .prepare('SELECT * FROM notifications WHERE recipient_id = ? ORDER BY id DESC LIMIT ?')
     .all(Number(recipientId), Number(limit));
   const profiles = new Map(listProfiles(false).map((p) => [p.id, p]));
-  const notifications = rows.map((r) => ({
-    ...r,
-    actor: r.actor_id ? profiles.get(r.actor_id) || null : null,
-  }));
+  const notifications = rows.map((r) => {
+    const resolved = r.target_view === 'feed' ? resolveFeedNotificationTarget(r) : null;
+    return {
+      ...r,
+      ...(resolved || {}),
+      actor: r.actor_id ? profiles.get(r.actor_id) || null : null,
+    };
+  });
   const unread_count = db
     .prepare('SELECT COUNT(*) AS c FROM notifications WHERE recipient_id = ? AND read_at IS NULL')
     .get(Number(recipientId)).c;
@@ -663,13 +757,11 @@ function createPost(authorId, content, parentId = null) {
   const clean = String(content || '').trim();
   if (!clean) throw new Error('Post content cannot be empty.');
   let parentAuthorId = null;
-  let rootId = null;
   if (parentId !== null && parentId !== undefined) {
     const parent = db.prepare('SELECT id, parent_id, author_id FROM posts WHERE id = ?').get(Number(parentId));
     if (!parent) throw new Error(`Parent post #${parentId} not found.`);
     parentAuthorId = parent.author_id;
     parentId = parent.id;
-    rootId = getRootPostId(parent.id);
   } else {
     parentId = null;
   }
@@ -679,6 +771,7 @@ function createPost(authorId, content, parentId = null) {
     .run(Number(authorId), parentId, clean, t);
   touchProfile(authorId);
   const created = getPostById(res.lastInsertRowid);
+  const target = buildFeedNotificationTarget(created.id);
   const notified = new Set();
   if (parentId && parentAuthorId && parentAuthorId !== Number(authorId)) {
     createNotification({
@@ -686,8 +779,8 @@ function createPost(authorId, content, parentId = null) {
       actor_id: authorId,
       kind: 'reply',
       target_view: 'feed',
-      target_id: `reply-${created.id}`,
-      target_extra: `post-${rootId || parentId}`,
+      target_id: target.target_id,
+      target_extra: target.target_extra,
       preview: clean,
     });
     notified.add(parentAuthorId);
@@ -697,8 +790,8 @@ function createPost(authorId, content, parentId = null) {
     authorId,
     'mention_post',
     'feed',
-    parentId ? `reply-${created.id}` : `post-${created.id}`,
-    parentId ? `post-${rootId || parentId}` : '',
+    target.target_id,
+    target.target_extra,
     notified
   );
   return created;
@@ -720,13 +813,14 @@ function setReaction(postId, profileId, value) {
       ON CONFLICT(post_id, profile_id) DO UPDATE SET value = excluded.value, created_at = excluded.created_at
     `).run(Number(postId), Number(profileId), value, nowIso());
     if (post.author_id !== Number(profileId)) {
+      const target = buildFeedNotificationTarget(post.id);
       createNotification({
         recipient_id: post.author_id,
         actor_id: profileId,
         kind: value === 'like' ? 'like' : 'dislike',
         target_view: 'feed',
-        target_id: post.parent_id ? `reply-${post.id}` : `post-${post.id}`,
-        target_extra: post.parent_id ? `post-${post.parent_id}` : '',
+        target_id: target.target_id,
+        target_extra: target.target_extra,
         preview: post.content,
       });
     }
@@ -1272,6 +1366,9 @@ module.exports = {
   updateProfile,
   listFeed,
   getPostById,
+  getRootPostId,
+  buildFeedNotificationTarget,
+  resolveFeedNotificationTarget,
   createPost,
   setReaction,
   createDm,

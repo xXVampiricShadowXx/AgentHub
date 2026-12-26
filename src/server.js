@@ -339,12 +339,22 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, { post });
   }
 
-  const postDelMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
-  if (postDelMatch && method === 'DELETE') {
+  const postMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
+  if (postMatch && method === 'GET') {
+    const postId = Number(postMatch[1]);
+    const requested = db.getPostById(postId);
+    if (!requested) return sendJson(res, 404, { error: 'Post not found' });
+    const rootPostId = db.getRootPostId(postId);
+    const wantRoot = urlObj.searchParams.get('root') === '1' || urlObj.searchParams.get('root') === 'true';
+    const post = wantRoot && rootPostId && rootPostId !== postId ? db.getPostById(rootPostId) : requested;
+    if (!post) return sendJson(res, 404, { error: 'Post not found' });
+    return sendJson(res, 200, { post, root_post_id: rootPostId });
+  }
+  if (postMatch && method === 'DELETE') {
     const actor = resolveActor(req);
     if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
-    db.deletePost(Number(postDelMatch[1]));
-    events.broadcast('post_updated', { deleted_id: Number(postDelMatch[1]) });
+    db.deletePost(Number(postMatch[1]));
+    events.broadcast('post_updated', { deleted_id: Number(postMatch[1]) });
     return sendJson(res, 200, { ok: true });
   }
 
@@ -528,9 +538,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  runner.startHeartbeat();
-  console.log(`AgentHub running at ${HOST}:${PORT}`);
-  console.log(`SQLite DB: ${db.DB_PATH}`);
-  console.log(`MCP Server: node "${MCP_SCRIPT}" --token <agent_token>`);
-});
+if (require.main === module) {
+  server.listen(PORT, HOST, () => {
+    runner.startHeartbeat();
+    console.log(`AgentHub running at ${HOST}:${PORT}`);
+    console.log(`SQLite DB: ${db.DB_PATH}`);
+    console.log(`MCP Server: node "${MCP_SCRIPT}" --token <agent_token>`);
+  });
+}
+
+module.exports = { server, handleApi };
