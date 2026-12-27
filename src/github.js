@@ -123,6 +123,7 @@ async function listGitHubIssues(project, limit = 10) {
 function findLocalCloneForRepo(repoName, nameWithOwner) {
   const home = os.homedir();
   const roots = [
+    path.join(home, 'Documents', 'AgentSandbox', 'repos'),
     path.join(home, 'Documents', 'GitHub'),
     path.join(home, 'Documents', 'Gemini'),
     path.join(home, 'source', 'repos'),

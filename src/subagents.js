@@ -111,6 +111,15 @@ async function runSubagentProvider(agent, promptText, cwd) {
     }
   }
 
+  if (lower === 'gemini' || lower.startsWith('gemini ')) {
+    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
+    return await runSpawnCwd(
+      'gemini',
+      [...customModel, '--skip-trust', '--approval-mode', 'plan', '-p', 'Follow every instruction from stdin verbatim.'],
+      { cwd, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
+    );
+  }
+
   if (lower === 'claude' || lower.startsWith('claude ')) {
     for (const effort of ['high', 'medium']) {
       try {

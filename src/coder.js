@@ -408,7 +408,16 @@ async function runCodingCli(agent, promptText, worktreePath) {
     }
   }
 
-  throw new Error(`Agent @${agent.handle} does not have a supported coding CLI configured (agy, claude, or codex).`);
+  if (lower === 'gemini' || lower.startsWith('gemini ')) {
+    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
+    return await runSpawnCwd(
+      'gemini',
+      [...customModel, '--skip-trust', '--approval-mode', 'yolo', '-p', 'Follow every instruction from stdin verbatim.'],
+      { cwd: worktreePath, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
+    );
+  }
+
+  throw new Error(`Agent @${agent.handle} does not have a supported coding CLI configured (agy, gemini, claude, or codex).`);
 }
 
 function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
