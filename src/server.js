@@ -179,7 +179,7 @@ async function handleApi(req, res, urlObj) {
     const project = db.getProjectById(Number(projPrsMatch[1]));
     if (!project) return sendJson(res, 404, { error: 'Project not found' });
     const limit = Number(urlObj.searchParams.get('limit') || 5);
-    return sendJson(res, 200, { prs: github.listOpenPrsWithFeedbackSync(project, limit) });
+    return sendJson(res, 200, { prs: await github.listOpenPrsWithFeedback(project, limit) });
   }
 
   const projIssuesMatch = pathname.match(/^\/api\/projects\/(\d+)\/issues$/);

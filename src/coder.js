@@ -1,7 +1,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
+const { runAgentCli, buildCodexExecArgs } = require('./agent-cli');
 const db = require('./db');
 const events = require('./events');
 const github = require('./github');
@@ -14,22 +15,6 @@ function slugify(text) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 36) || 'task';
-}
-
-function buildCodexExecArgs(outFile) {
-  const args = [
-    'exec',
-    '--skip-git-repo-check',
-    '--sandbox',
-    'workspace-write',
-    '-c',
-    'approval_policy="never"',
-  ];
-  if (outFile) {
-    args.push('-o', outFile);
-  }
-  args.push('-');
-  return args;
 }
 
 function buildBaseBranchName(agentHandle, job = {}) {
@@ -290,134 +275,8 @@ function runGhSync(args, cwd, timeoutMs = 30000) {
   }).trim();
 }
 
-function runSpawnCwd(cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      cwd: opts.cwd,
-      shell: Boolean(opts.shell),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    const timeoutMs = opts.timeoutMs || 600000;
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      reject(new Error(`Coding CLI timed out after ${Math.round(timeoutMs / 1000)}s`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
-    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    child.on('error', (err) => { clearTimeout(timer); reject(err); });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0 && !stdout.trim()) {
-        return reject(new Error(stderr.trim().slice(-600) || `CLI exited with code ${code}`));
-      }
-      resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code });
-    });
-
-    if (opts.stdinText !== undefined) {
-      child.stdin.write(opts.stdinText);
-    }
-    child.stdin.end();
-  });
-}
-
-async function runCodingCli(agent, promptText, worktreePath) {
-  const rawCmd = String(agent.cli_command || '').trim();
-  const lower = rawCmd.toLowerCase();
-  const TIMEOUT_MS = 600000; // 10 minutes for real coding tasks
-
-  if (lower === 'agy' || lower.startsWith('agy ')) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-    const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
-    const useShell = !fs.existsSync(agyExe);
-    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
-    const promptFile = promptText.length > 3500
-      ? path.join(os.tmpdir(), `agenthub-agy-code-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
-      : null;
-    if (promptFile) fs.writeFileSync(promptFile, promptText, 'utf8');
-    const promptArg = promptFile
-      ? `Read and follow every instruction in ${promptFile} verbatim.`
-      : promptText;
-
-    try {
-      for (const effort of ['max', 'xhigh', 'high']) {
-        try {
-          return await runSpawnCwd(agyBin, [...customModel, '--effort', effort, '-p', promptArg], {
-            cwd: worktreePath,
-            shell: useShell,
-            timeoutMs: TIMEOUT_MS,
-          });
-        } catch (err) {
-          if (/has no ["']?(max|xhigh)["']? effort|invalid effort/i.test(err.message)) continue;
-          throw err;
-        }
-      }
-      return await runSpawnCwd(agyBin, [...customModel, '-p', promptArg], {
-        cwd: worktreePath,
-        shell: useShell,
-        timeoutMs: TIMEOUT_MS,
-      });
-    } finally {
-      if (promptFile) { try { fs.unlinkSync(promptFile); } catch {} }
-    }
-  }
-
-  if (lower === 'claude' || lower.startsWith('claude ')) {
-    const flagSets = [
-      ['-p', '--model', 'opus', '--effort', 'max', '--permission-mode', 'bypassPermissions'],
-      ['-p', '--model', 'opus', '--effort', 'high', '--permission-mode', 'bypassPermissions'],
-      ['-p', '--model', 'opus', '--dangerously-skip-permissions'],
-    ];
-    let lastErr;
-    for (const flags of flagSets) {
-      try {
-        return await runSpawnCwd('claude', flags, {
-          cwd: worktreePath,
-          shell: true,
-          stdinText: promptText,
-          timeoutMs: TIMEOUT_MS,
-        });
-      } catch (err) {
-        lastErr = err;
-        if (/unknown option|invalid|effort|permission-mode/i.test(err.message)) continue;
-        throw err;
-      }
-    }
-    throw lastErr || new Error('Claude CLI coding run failed.');
-  }
-
-  if (lower === 'codex' || lower.startsWith('codex ')) {
-    const outFile = path.join(os.tmpdir(), `agenthub-codex-code-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
-    try {
-      const res = await runSpawnCwd(
-        'codex',
-        buildCodexExecArgs(outFile),
-        { cwd: worktreePath, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
-      );
-      if (fs.existsSync(outFile)) {
-        const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
-        if (finalMsg) res.stdout = finalMsg;
-      }
-      return res;
-    } finally {
-      try { fs.unlinkSync(outFile); } catch {}
-    }
-  }
-
-  if (lower === 'gemini' || lower.startsWith('gemini ')) {
-    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
-    return await runSpawnCwd(
-      'gemini',
-      [...customModel, '--skip-trust', '--approval-mode', 'yolo', '-p', 'Follow every instruction from stdin verbatim.'],
-      { cwd: worktreePath, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
-    );
-  }
-
-  throw new Error(`Agent @${agent.handle} does not have a supported coding CLI configured (agy, gemini, claude, or codex).`);
+function runCodingCli(agent, promptText, worktreePath) {
+  return runAgentCli(agent, promptText, { mode: 'code', cwd: worktreePath });
 }
 
 function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
@@ -441,7 +300,7 @@ function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
   }
 }
 
-function enqueueCodingJob({ project_id, agent_handle, issue_number = null, title, instructions = '', requested_by = 'valarie' }) {
+function createCheckedJob({ project_id, agent_handle, issue_number = null, title, instructions = '', requested_by = 'valarie' }) {
   const project = db.getProjectById(Number(project_id));
   if (!project) throw new Error(`Project #${project_id} not found.`);
   if (!project.allow_agent_coding) {
@@ -471,7 +330,7 @@ function enqueueCodingJob({ project_id, agent_handle, issue_number = null, title
     throw new Error(`An open PR already exists for issue #${cleanIssue}: ${dupPr.url}`);
   }
 
-  const job = db.createCodingJob({
+  return db.createCodingJob({
     project_id: project.id,
     agent_handle: agent.handle,
     issue_number: cleanIssue,
@@ -479,12 +338,34 @@ function enqueueCodingJob({ project_id, agent_handle, issue_number = null, title
     instructions: String(instructions || '').trim(),
     requested_by: String(requested_by || 'valarie'),
   });
+}
+
+function enqueueCodingJob(data) {
+  const job = createCheckedJob(data);
   events.broadcast('coding_jobs_changed', { job });
   processQueue().catch(() => {});
   return job;
 }
 
-async function executeJob(job) {
+// Local verification exercises the actual worktree, provider and commit code.
+// Never expose a queued job to the separate publishing worker, even on restart.
+async function runLocalCodingCheck(data, verify) {
+  if (isRunningJob) throw new Error('A coding job is already running.');
+  let job;
+  db.db.exec('BEGIN IMMEDIATE');
+  try {
+    job = createCheckedJob({ ...data, issue_number: null });
+    job = db.updateCodingJob(job.id, { status: 'running' });
+    db.db.exec('COMMIT');
+  } catch (err) {
+    db.db.exec('ROLLBACK');
+    throw err;
+  }
+  await executeJob(job, { localOnly: true, verify });
+  return db.getCodingJobById(job.id);
+}
+
+async function executeJob(job, { localOnly = false, verify } = {}) {
   const project = db.getProjectById(job.project_id);
   const agent = db.getProfileByHandle(job.agent_handle, true);
   const repoPath = github.stripQuotes(project.local_path);
@@ -516,7 +397,7 @@ async function executeJob(job) {
     const detectedBase = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath);
     baseBranch = detectedBase && detectedBase !== 'HEAD' ? detectedBase : 'main';
     baseRef = runGit(['rev-parse', 'HEAD'], repoPath);
-    branchName = pickUniqueBranchName(repoPath, baseBranchName, { jobId: job.id });
+    branchName = pickUniqueBranchName(repoPath, baseBranchName, { jobId: job.id, checkRemote: !localOnly });
 
     db.updateCodingJob(job.id, {
       branch_name: branchName,
@@ -557,7 +438,9 @@ async function executeJob(job) {
       `1. Edit files ONLY inside the current working directory (${worktreePath}).`,
       `2. If your CLI supports spawning subagents (for parallel codebase exploration, code review, or test verification), you are welcome to use them inside this worktree.`,
       `3. Verify your changes (e.g. run node --check on modified JS files or existing project tests).`,
-      `4. Do NOT switch branches, do NOT touch main, do NOT push, and do NOT merge any PRs — AgentHub will commit, push, and open the PR for @valarie to review.`,
+      localOnly
+        ? '4. This is a local check. Do not commit, switch branches, touch main, push, send messages or open/merge PRs. AgentHub will make a local commit only.'
+        : '4. Do not switch branches, touch main, push, merge or enable auto-merge. AgentHub will commit, push, and open a PR for Valarie to review.',
       `5. When finished, output a concise 2-4 sentence summary of what you changed and tested.`,
     ]
       .filter(Boolean)
@@ -565,6 +448,7 @@ async function executeJob(job) {
 
     const cliRes = await runCodingCli(agent, codingPrompt, worktreePath);
     const summaryText = (cliRes.stdout || 'Completed changes.').slice(-1200);
+    if (localOnly && verify) await verify({ worktreePath, baseRef, branchName, summaryText });
 
     // Stage & commit any uncommitted changes left by the agent
     const statusOut = runGit(['status', '--porcelain'], worktreePath);
@@ -580,6 +464,19 @@ async function executeJob(job) {
     }
     if (aheadCount === 0) {
       throw new Error(`@${agent.handle} finished without making any code changes. Output: ${summaryText.slice(0, 260)}`);
+    }
+
+    if (localOnly) {
+      const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+      const finished = db.updateCodingJob(job.id, {
+        status: 'local_complete',
+        log_summary: ('Local only ' + sha + '\n' + summaryText).slice(0, 600),
+        finished_at: new Date().toISOString(),
+      });
+      db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'local_complete', 'ok', project.name + ': ' + sha);
+      events.broadcast('coding_jobs_changed', { job: finished });
+      jobSucceeded = true;
+      return;
     }
 
     db.updateCodingJob(job.id, {
@@ -616,7 +513,7 @@ async function executeJob(job) {
     });
 
     const updatedProj = db.updateProject(project.id, {
-      append_note: `[@${agent.handle}] Opened PR for "${job.title}": ${prUrl}`,
+      append_note: `[${agent.display_name}] Opened PR for "${job.title}": ${prUrl}`,
     });
 
     // Notify human user(s) that a PR is ready for review
@@ -655,6 +552,7 @@ async function executeJob(job) {
       branchCreated,
       wasPushed: branchPushed,
       jobSucceeded,
+      checkRemote: !localOnly,
     });
   }
 }
@@ -675,6 +573,7 @@ async function processQueue() {
 
 module.exports = {
   enqueueCodingJob,
+  runLocalCodingCheck,
   processQueue,
   slugify,
   buildCodexExecArgs,

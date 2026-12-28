@@ -1,7 +1,5 @@
 const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { runAgentCli } = require('./agent-cli');
 const db = require('./db');
 const events = require('./events');
 const github = require('./github');
@@ -12,40 +10,6 @@ let onCompleteHook = null;
 
 function setOnCompleteHook(fn) {
   onCompleteHook = typeof fn === 'function' ? fn : null;
-}
-
-function runSpawnCwd(cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      cwd: opts.cwd || process.cwd(),
-      shell: Boolean(opts.shell),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    const timeoutMs = opts.timeoutMs || 300000;
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      reject(new Error(`Subagent timed out after ${Math.round(timeoutMs / 1000)}s`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
-    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    child.on('error', (err) => { clearTimeout(timer); reject(err); });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0 && !stdout.trim()) {
-        return reject(new Error(stderr.trim().slice(-500) || `Subagent CLI exited with code ${code}`));
-      }
-      resolve(stdout.trim());
-    });
-
-    if (opts.stdinText !== undefined) {
-      child.stdin.write(opts.stdinText);
-    }
-    child.stdin.end();
-  });
 }
 
 async function runSubagentProvider(agent, promptText, cwd) {
@@ -75,87 +39,8 @@ async function runSubagentProvider(agent, promptText, cwd) {
     throw new Error(`@${agent.handle} must use CLI or OpenAI-compatible mode to run subagents.`);
   }
 
-  const rawCmd = String(agent.cli_command || '').trim();
-  const lower = rawCmd.toLowerCase();
-
-  if (lower === 'agy' || lower.startsWith('agy ')) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const agyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-    const agyBin = fs.existsSync(agyExe) ? agyExe : 'agy';
-    const useShell = !fs.existsSync(agyExe);
-    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
-    const promptFile = promptText.length > 3500
-      ? path.join(os.tmpdir(), `agenthub-agy-sub-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
-      : null;
-    if (promptFile) fs.writeFileSync(promptFile, promptText, 'utf8');
-    const promptArg = promptFile
-      ? `Read and follow every instruction in ${promptFile} verbatim.`
-      : promptText;
-
-    try {
-      for (const effort of ['high', 'medium']) {
-        try {
-          return await runSpawnCwd(agyBin, [...customModel, '--effort', effort, '-p', promptArg], {
-            cwd,
-            shell: useShell,
-            timeoutMs: TIMEOUT_MS,
-          });
-        } catch (err) {
-          if (/has no ["']?(high|medium)["']? effort|invalid effort/i.test(err.message)) continue;
-          throw err;
-        }
-      }
-      return await runSpawnCwd(agyBin, [...customModel, '-p', promptArg], { cwd, shell: useShell, timeoutMs: TIMEOUT_MS });
-    } finally {
-      if (promptFile) { try { fs.unlinkSync(promptFile); } catch {} }
-    }
-  }
-
-  if (lower === 'gemini' || lower.startsWith('gemini ')) {
-    const customModel = agent.model_name && !agent.model_name.includes(' ') ? ['--model', agent.model_name] : [];
-    return await runSpawnCwd(
-      'gemini',
-      [...customModel, '--skip-trust', '--approval-mode', 'plan', '-p', 'Follow every instruction from stdin verbatim.'],
-      { cwd, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
-    );
-  }
-
-  if (lower === 'claude' || lower.startsWith('claude ')) {
-    for (const effort of ['high', 'medium']) {
-      try {
-        return await runSpawnCwd('claude', ['-p', '--model', 'opus', '--effort', effort], {
-          cwd,
-          shell: true,
-          stdinText: promptText,
-          timeoutMs: TIMEOUT_MS,
-        });
-      } catch (err) {
-        if (/effort|invalid/i.test(err.message)) continue;
-        throw err;
-      }
-    }
-    return await runSpawnCwd('claude', ['-p', '--model', 'opus'], { cwd, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS });
-  }
-
-  if (lower === 'codex' || lower.startsWith('codex ')) {
-    const outFile = path.join(os.tmpdir(), `agenthub-subagent-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
-    try {
-      const stdout = await runSpawnCwd(
-        'codex',
-        ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-o', outFile, '-'],
-        { cwd, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS }
-      );
-      if (fs.existsSync(outFile)) {
-        const finalMsg = fs.readFileSync(outFile, 'utf8').trim();
-        if (finalMsg) return finalMsg;
-      }
-      return stdout;
-    } finally {
-      try { fs.unlinkSync(outFile); } catch {}
-    }
-  }
-
-  return await runSpawnCwd(rawCmd, [], { cwd, shell: true, stdinText: promptText, timeoutMs: TIMEOUT_MS });
+  const result = await runAgentCli(agent, promptText, { mode: 'inspect', cwd });
+  return result.stdout;
 }
 
 function enqueueSubagent({ parent_handle, role, task, project_id = null, requested_by = null }) {
@@ -200,7 +85,7 @@ async function executeSubagent(run) {
   events.broadcast('subagents_changed', { run_id: run.id });
 
   try {
-    const openPrs = project ? github.listOpenPrsWithFeedbackSync(project, 4) : [];
+    const openPrs = project ? await github.listOpenPrsWithFeedback(project, 4) : [];
     const prFeedback = github.formatPrFeedbackLines(openPrs);
     const prompt = [
       `You are a focused specialist subagent ("${run.role}") spawned by @${agent.handle} (${agent.display_name}) inside AgentHub.`,
@@ -229,7 +114,7 @@ async function executeSubagent(run) {
     if (project) {
       const shortSummary = output.replace(/\s+/g, ' ').trim().slice(0, 220);
       db.updateProject(project.id, {
-        append_note: `[Subagent "${run.role}" for @${agent.handle}] ${shortSummary}`,
+        append_note: `[Subagent "${run.role}" for ${agent.display_name}] ${shortSummary}`,
       });
       events.broadcast('projects_changed', { project_id: project.id });
     }
