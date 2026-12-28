@@ -69,6 +69,21 @@ function fixture(t) {
   return { db, git, repo, load, project, agent, head };
 }
 
+test('the shared database waits for brief concurrent writes before failing', t => {
+  const testPath = fs.mkdtempSync(path.join(os.tmpdir(), 'AgentHub db test '));
+  const src = path.join(testPath, 'src');
+  fs.mkdirSync(src);
+  fs.copyFileSync(require.resolve('../src/db'), path.join(src, 'db.js'));
+  const { db } = require(path.join(src, 'db'));
+  t.after(() => {
+    db.close();
+    fs.rmSync(testPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const { timeout } = db.prepare('PRAGMA busy_timeout').get();
+  assert.ok(timeout >= 1000 && timeout <= 10000);
+  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+});
+
 test('real Git snapshot, issue and PR are visible to a runner turn without self mentions', async t => {
   const { db, load, head, project } = fixture(t);
   let prompt = '';
