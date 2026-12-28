@@ -97,6 +97,34 @@ test('real Git snapshot, issue and PR are visible to a runner turn without self 
   assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM dms WHERE sender_id = recipient_id').get().n, 0);
 });
 
+test('the watcher skips idle ticks and wakes once per Git or GitHub change', async t => {
+  const { db, git, load, agent } = fixture(t);
+  db.setSetting('global_cooldown_sec', '0');
+  db.db.prepare('UPDATE profiles SET auto_enabled=(id=?), cooldown_sec=0').run(agent.id);
+  const github = load('github');
+  let digest = 'initial';
+  github.getRepoActivity = async () => ({ issues: [], prs: [], digest });
+  let calls = 0;
+  load('agent-cli').runAgentCli = async () => {
+    calls++;
+    return { stdout: '{"actions":[],"next_check_in_minutes":null}' };
+  };
+  const runner = load('runner');
+  const wakeOnce = async count => {
+    const wake = await runner.runHeartbeatTick();
+    assert.equal(wake.ok, true, wake.reason || wake.error);
+    assert.equal(wake.result.action, 'pass');
+    assert.equal(db.listRunnerLogs(1)[0].trigger_type, 'world_event');
+    assert.equal((await runner.runHeartbeatTick()).skipped, true);
+    assert.equal(calls, count);
+  };
+  await wakeOnce(1);
+  git('commit', '--allow-empty', '-m', 'New local commit');
+  await wakeOnce(2);
+  digest = 'updated review';
+  await wakeOnce(3);
+});
+
 test('an auth error backs off and a forced successful login check clears it', async t => {
   const { db, load } = fixture(t);
   let calls = 0;
