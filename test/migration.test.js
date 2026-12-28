@@ -22,6 +22,18 @@ test('display labels are not model IDs and explicit model choices survive', () =
   assert.ok(codex.includes('approval_policy="never"'));
 });
 
+test('MXC runs headless without changing the requested permission scope', () => {
+  for (const sandbox of ['read-only', 'workspace-write']) {
+    const args = buildCodexExecArgs('path with spaces', { sandbox, ephemeral: true, windowsSandbox: 'mxc', minimal: true });
+    assert.equal(args[args.indexOf('--sandbox') + 1], sandbox);
+    assert.ok(args.includes('windows.sandbox="mxc"'));
+    assert.ok(args.includes('mcp_servers.agenthub-codex.enabled=false'));
+    assert.equal(args.filter(x => x === '--disable').length, 2);
+    assert.ok(!args.some(a => a.includes('danger')));
+    assert.equal(args.at(-1), '-');
+  }
+});
+
 test('unavailable GitHub access is distinguishable from an empty issue list', () => {
   assert.match(formatIssueSummary({ issues: [], prs: [], unavailable: true }), /unavailable/i);
   assert.match(formatIssueSummary({ issues: [], prs: [], unavailable: false }), /none/);

@@ -81,11 +81,16 @@ function runSpawn(command, args, { cwd, stdinText = '', timeoutMs = 300000, env 
   });
 }
 
-function buildCodexExecArgs(outFile, { sandbox = 'workspace-write', model, effort, ephemeral = false } = {}) {
+function buildCodexExecArgs(outFile, { sandbox = 'workspace-write', model, effort, ephemeral = false,
+  windowsSandbox, minimal = false } = {}) {
   const args = ['exec', '--skip-git-repo-check', '--sandbox', sandbox, '-c', 'approval_policy="never"'];
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (ephemeral) args.push('--ephemeral', '-c', 'mcp_servers.agenthub-codex.enabled=false');
+  // These overrides apply to the child CLI only. Keep the user's desktop
+  // configuration and the chosen read-only/workspace-write scope intact.
+  if (windowsSandbox === 'mxc') args.push('-c', 'windows.sandbox="mxc"');
+  if (minimal) args.push('--disable', 'apps', '--disable', 'plugins', '-c', 'mcp_servers.node_repl.enabled=false');
   if (outFile) args.push('-o', outFile);
   args.push('-');
   return args;
@@ -178,6 +183,8 @@ async function runAgentCli(agent, promptText, { cwd = process.cwd(), mode = 'tur
     const args = buildCodexExecArgs(file, {
       model, effort: codexEffort(model), ephemeral: true,
       sandbox: mode === 'code' ? 'workspace-write' : 'read-only',
+      windowsSandbox: process.platform === 'win32' ? process.env.AGENTHUB_CODEX_WINDOWS_SANDBOX : undefined,
+      minimal: process.env.AGENTHUB_CODEX_MINIMAL === '1',
     });
     const result = await runSpawn(command, [...prefix, ...args], stdin);
     const last = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
