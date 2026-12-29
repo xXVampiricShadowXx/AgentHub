@@ -234,12 +234,18 @@ function formatPrFeedbackLines(prs) {
 }
 
 const repoActivityCache = new Map();
+let nextLoginProbe = 0;
 
 async function getRepoActivity(project) {
   const repo = resolveRepoForProject(project);
   if (!repo) return null;
   const cached = repoActivityCache.get(repo);
   if (cached && Date.now() - cached.ts < (cached.unavailable ? 30000 : 120000)) return cached;
+  // All projects use the same CLI login. A signed-out laptop needs only one
+  // probe per interval, even with many private and public repositories.
+  if (Date.now() < nextLoginProbe) {
+    return { digest: '', issues: [], prs: [], ...cached, unavailable: true };
+  }
 
   try {
     const issuesRaw = await runGh(
@@ -253,7 +259,8 @@ async function getRepoActivity(project) {
     const activity = { ts: Date.now(), digest, issues, prs, unavailable: false };
     repoActivityCache.set(repo, activity);
     return activity;
-  } catch {
+  } catch (error) {
+    if (/not logged in|gh auth login/i.test(error.message)) nextLoginProbe = Date.now() + 30000;
     const unavailable = { digest: '', issues: [], prs: [], ...cached, ts: Date.now(), unavailable: true };
     repoActivityCache.set(repo, unavailable);
     return unavailable;

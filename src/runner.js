@@ -419,7 +419,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   const now = Date.now();
   if (!force) {
     if (agent.backoff_until && new Date(agent.backoff_until).getTime() > now) {
-      return { skipped: true, reason: `Rate-limit backoff active until ${agent.backoff_until}` };
+      return { skipped: true, reason: `Retry scheduled after ${agent.backoff_until}` };
     }
     if (now - lastGlobalRunAt < settings.global_cooldown_sec * 1000) {
       return { skipped: true, reason: 'Global cooldown active' };
@@ -495,7 +495,10 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     events.broadcast('runner_status', getRunnerStatus());
     return { ok: true, result: { action: summaryAction, detail: summaryDetail, results } };
   } catch (err) {
-    const backoffIso = parseRateLimitBackoffIso(err.message);
+    // A failed automatic turn leaves the event unread. Give the host a
+    // chance to recover instead of starting the same CLI on every tick.
+    const backoffIso = parseRateLimitBackoffIso(err.message)
+      || (!force ? new Date(Date.now() + 2 * 60000).toISOString() : null);
     if (backoffIso) {
       const updatedProf = db.updateProfileSchedule(agent.id, { backoff_until: backoffIso });
       events.broadcast('profile_changed', updatedProf);
@@ -511,6 +514,9 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
 
 function parseRateLimitBackoffIso(errMsg) {
   const msg = String(errMsg || '');
+  if (/CLI timed out|ETIMEDOUT|ENOMEM|paging file is too small|not enough memory/i.test(msg)) {
+    return new Date(Date.now() + 15 * 60000).toISOString();
+  }
   // Keep missing credentials from monopolizing the runner. A manual turn
   // immediately after signing in can bypass and clear this backoff.
   if (/not logged in|please (?:run .*login|set an auth method)|authentication required|not signed in|unauthenticated|login required/i.test(msg)) {
@@ -530,12 +536,27 @@ function parseRateLimitBackoffIso(errMsg) {
   return new Date(Date.now() + 45 * 60000).toISOString();
 }
 
+// Avoid spawning a Git process per project on every idle tick. Read ordinary
+// loose branches directly. Git resolves packed refs, linked worktrees, and
+// nonstandard storage. Use the full object ID in both cases.
+async function watcherHead(dir) {
+  const gitDir = path.join(dir, '.git');
+  const read = async file => (await fs.promises.readFile(path.join(gitDir, file), 'utf8')).trim();
+  try {
+    let head = await read('HEAD');
+    const branch = /^ref: (refs\/heads\/[\w.-]+(?:\/[\w.-]+)*)$/.exec(head);
+    if (branch && !branch[1].split('/').some(part => part.startsWith('.'))) head = await read(branch[1]);
+    if (/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(head)) return head;
+  } catch { /* Ask Git if this isn't an ordinary checkout. */ }
+  return gitText(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '');
+}
+
 async function projectSignature() {
   const parts = [];
   for (const p of db.listProjects()) {
     const dir = github.stripQuotes(p.local_path);
     const head = dir && fs.existsSync(path.join(dir, '.git'))
-      ? await gitText(dir, ['rev-parse', '--short', 'HEAD']).catch(() => '') : '';
+      ? await watcherHead(dir) : '';
     const activity = p.allow_agent_coding ? await github.getRepoActivity(p) : null;
     parts.push(`${p.id}:${p.updated_at}:${head}:${activity?.digest || ''}`);
   }

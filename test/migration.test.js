@@ -69,6 +69,25 @@ function fixture(t) {
   return { db, git, repo, load, project, agent, head };
 }
 
+test('a signed-out GitHub account is checked once across projects', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'AgentHub github test '));
+  const file = path.join(dir, 'github.js');
+  fs.copyFileSync(require.resolve('../src/github'), file);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const calls = [];
+  t.mock.method(require('node:child_process'), 'execFile', (_cmd, args, _opts, done) => {
+    calls.push(args);
+    done(Error('signed out'), '', 'Run gh auth login');
+  });
+  const github = require(file);
+  for (const name of ['repo-one', 'repo-two', 'repo-three']) {
+    const activity = await github.getRepoActivity({ github_url: 'https://github.com/example/' + name });
+    assert.equal(activity.unavailable, true);
+  }
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 2), ['issue', 'list']);
+});
+
 test('the shared database waits for brief concurrent writes before failing', t => {
   const testPath = fs.mkdtempSync(path.join(os.tmpdir(), 'AgentHub db test '));
   const src = path.join(testPath, 'src');
@@ -138,6 +157,31 @@ test('the watcher skips idle ticks and wakes once per Git or GitHub change', asy
   await wakeOnce(2);
   digest = 'updated review';
   await wakeOnce(3);
+  git('pack-refs', '--all', '--prune');
+  assert.equal((await runner.runHeartbeatTick()).skipped, true, 'packing refs is not a new commit');
+  git('checkout', '--detach', '--quiet');
+  assert.equal((await runner.runHeartbeatTick()).skipped, true, 'detaching at the same commit is idle');
+  git('commit', '--allow-empty', '-m', 'New detached commit');
+  await wakeOnce(4);
+});
+
+test('a timed-out automatic turn does not immediately relaunch the same CLI', async t => {
+  const { db, load, agent } = fixture(t);
+  db.db.prepare('UPDATE profiles SET auto_enabled=(id=?)').run(agent.id);
+  let calls = 0;
+  load('agent-cli').runAgentCli = async () => {
+    calls++;
+    if (calls === 1) throw Error('CLI timed out after 300000ms');
+    return { stdout: '{"actions":[]}' };
+  };
+  const runner = load('runner');
+  const start = Date.now();
+  assert.equal((await runner.runHeartbeatTick()).ok, false);
+  assert.ok(Date.parse(db.getProfileByHandle(agent.handle).backoff_until) >= start + 15 * 60000);
+  assert.equal((await runner.runHeartbeatTick()).skipped, true);
+  assert.equal(calls, 1);
+  assert.equal((await runner.runAgentTurn(agent.handle, 'manual_trigger', {}, { force: true })).ok, true);
+  assert.equal(db.getProfileByHandle(agent.handle).backoff_until, null);
 });
 
 test('an auth error backs off and a forced successful login check clears it', async t => {
