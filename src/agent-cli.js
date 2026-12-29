@@ -122,15 +122,15 @@ function modelId(agent) {
   return id;
 }
 
-function buildClaudeArgs(mode, model, cwd) {
+function buildClaudeArgs(mode, model) {
   const args = ['-p', '--model', model || 'opus', '--effort', 'max', '--strict-mcp-config', '--no-session-persistence'];
   if (mode === 'code') {
     args.push('--permission-mode', 'bypassPermissions', '--disallowedTools',
       'Bash(git push *)', 'Bash(gh pr merge *)', 'PowerShell(git push *)', 'PowerShell(gh pr merge *)');
   } else {
-    args.push('--tools', 'Read,Grep,Glob');
-    const root = path.dirname(cwd);
-    if (mode === 'turn' && path.basename(root).toLowerCase() === 'repos') args.push('--add-dir', root);
+    // The prompt of a turn already holds the repo and GitHub state. With file tools, max effort kept exploring the
+    // repos until the time limit. A closer look is a subagent's job, which does not hold up the other agents.
+    args.push('--tools', mode === 'inspect' ? 'Read,Grep,Glob' : '');
   }
   return args;
 }
@@ -166,13 +166,16 @@ async function runAgy(model, prompt, options) {
   }
 }
 
-async function runAgentCli(agent, promptText, { cwd = process.cwd(), mode = 'turn', timeoutMs } = {}) {
-  if (!['turn', 'inspect', 'code'].includes(mode)) throw new Error('Unknown CLI invocation mode.');
+// Only one turn runs at a time, so turns stay short. Subagents and coding jobs run beside them.
+const TIME_LIMIT_MS = { turn: 5 * 60000, inspect: 20 * 60000, code: 45 * 60000 };
+
+async function runAgentCli(agent, promptText, { cwd = process.cwd(), mode = 'turn', timeoutMs = TIME_LIMIT_MS[mode] } = {}) {
+  if (!Object.hasOwn(TIME_LIMIT_MS, mode)) throw new Error('Unknown CLI invocation mode.');
   const raw = String(agent.cli_command || '').trim();
   if (!raw) throw new Error('CLI command is not configured on this profile.');
   const name = raw.split(/\s+/)[0].toLowerCase().replace(/\.(cmd|exe|ps1)$/i, '');
   const model = modelId(agent);
-  const options = { cwd, timeoutMs: timeoutMs ?? (mode === 'code' ? 45 * 60000 : 5 * 60000) };
+  const options = { cwd, timeoutMs };
   if (name === 'agy') return runAgy(model, promptText, options);
   const stdin = { ...options, stdinText: promptText };
   if (!Object.hasOwn(npmPackages, name)) {
@@ -182,7 +185,7 @@ async function runAgentCli(agent, promptText, { cwd = process.cwd(), mode = 'tur
   }
   const { command, prefix } = process.platform === 'win32'
     ? resolveWindowsCli(name) : { command: name, prefix: [] };
-  if (name === 'claude') return runSpawn(command, [...prefix, ...buildClaudeArgs(mode, model, cwd)], stdin);
+  if (name === 'claude') return runSpawn(command, [...prefix, ...buildClaudeArgs(mode, model)], stdin);
   if (name === 'gemini') return runSpawn(command, [...prefix, ...buildGeminiArgs(mode, model)], stdin);
 
   const file = path.join(os.tmpdir(), 'agenthub-codex-' + randomUUID() + '.txt');

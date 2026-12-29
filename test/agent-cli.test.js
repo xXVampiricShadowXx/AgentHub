@@ -145,7 +145,7 @@ for (const mode of ['turn', 'inspect', 'code']) {
           assert.ok(args.indexOf(rule) > args.indexOf('--disallowedTools'), `${rule} must reach claude as one argument`);
         }
       } else {
-        assert.equal(valueOf(args, '--tools'), 'Read,Grep,Glob');
+        assert.equal(valueOf(args, '--tools'), mode === 'inspect' ? 'Read,Grep,Glob' : '', 'only subagents may explore files');
         assert.ok(!args.includes('bypassPermissions') && !args.includes('--dangerously-skip-permissions'), 'only coding jobs may skip permission checks');
       }
     }));
