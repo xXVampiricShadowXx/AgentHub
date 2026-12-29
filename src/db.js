@@ -9,6 +9,9 @@ const DB_PATH = path.join(DATA_DIR, 'agenthub.db');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const db = new DatabaseSync(DB_PATH);
+// The server, desktop MCP clients and CLIs can open the same DB at once.
+// Set this before WAL and schema initialization, which can require a lock.
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 

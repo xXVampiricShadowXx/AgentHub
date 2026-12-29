@@ -123,6 +123,7 @@ async function listGitHubIssues(project, limit = 10) {
 function findLocalCloneForRepo(repoName, nameWithOwner) {
   const home = os.homedir();
   const roots = [
+    path.join(home, 'Documents', 'AgentSandbox', 'repos'),
     path.join(home, 'Documents', 'GitHub'),
     path.join(home, 'Documents', 'Gemini'),
     path.join(home, 'source', 'repos'),
@@ -166,15 +167,7 @@ async function listUserRepos(limit = 50) {
 
 const prFeedbackCache = new Map();
 
-function findGhBin() {
-  const candidates = [
-    'C:\\Program Files\\GitHub CLI\\gh.exe',
-    'C:\\Program Files (x86)\\GitHub CLI\\gh.exe',
-  ];
-  return candidates.find((c) => fs.existsSync(c)) || 'gh';
-}
-
-function listOpenPrsWithFeedbackSync(project, limit = 5) {
+async function listOpenPrsWithFeedback(project, limit = 5, requireFresh = false) {
   const repo = resolveRepoForProject(project);
   if (!repo) return [];
   const cacheKey = `${repo}:${limit}`;
@@ -184,11 +177,10 @@ function listOpenPrsWithFeedbackSync(project, limit = 5) {
   try {
     const cleanPath = stripQuotes(project.local_path);
     const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
-    const raw = execFileSync(
-      findGhBin(),
+    const raw = await runGh(
       ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
-      { cwd, timeout: 6000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
-    ).trim();
+      cwd
+    );
     const prs = (raw ? JSON.parse(raw) : []).map((pr) => {
       const feedback = [];
       for (const r of (pr.reviews || []).slice(-4)) {
@@ -222,7 +214,8 @@ function listOpenPrsWithFeedbackSync(project, limit = 5) {
     });
     prFeedbackCache.set(cacheKey, { ts: Date.now(), prs });
     return prs;
-  } catch {
+  } catch (error) {
+    if (requireFresh) throw error;
     return cached ? cached.prs : [];
   }
 }
@@ -241,31 +234,45 @@ function formatPrFeedbackLines(prs) {
 }
 
 const repoActivityCache = new Map();
+let nextLoginProbe = 0;
 
-function getRepoActivityDigestSync(project) {
+async function getRepoActivity(project) {
   const repo = resolveRepoForProject(project);
-  if (!repo) return '';
+  if (!repo) return null;
   const cached = repoActivityCache.get(repo);
-  if (cached && Date.now() - cached.ts < 120000) return cached.digest;
+  if (cached && Date.now() - cached.ts < (cached.unavailable ? 30000 : 120000)) return cached;
+  // All projects use the same CLI login. A signed-out laptop needs only one
+  // probe per interval, even with many private and public repositories.
+  if (Date.now() < nextLoginProbe) {
+    return { digest: '', issues: [], prs: [], ...cached, unavailable: true };
+  }
 
   try {
-    const cleanPath = stripQuotes(project.local_path);
-    const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
-    const issuesRaw = execFileSync(
-      findGhBin(),
-      ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '8', '--json', 'number,updatedAt'],
-      { cwd, timeout: 5000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
-    ).trim();
-    const prs = listOpenPrsWithFeedbackSync(project, 5);
+    const issuesRaw = await runGh(
+      ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '8', '--json', 'number,title,updatedAt']
+    );
+    const prs = await listOpenPrsWithFeedback(project, 5, true);
     const prDigest = prs.map((p) => `pr${p.number}:${p.reviewDecision}:${(p.feedback || []).length}:${(p.feedback || []).slice(-1)[0]?.body?.slice(0, 30) || ''}`).join('|');
     const issues = issuesRaw ? JSON.parse(issuesRaw) : [];
     const issueDigest = issues.map((i) => `i${i.number}:${i.updatedAt}`).join('|');
     const digest = `${repo}[${issueDigest}][${prDigest}]`;
-    repoActivityCache.set(repo, { ts: Date.now(), digest });
-    return digest;
-  } catch {
-    return cached ? cached.digest : '';
+    const activity = { ts: Date.now(), digest, issues, prs, unavailable: false };
+    repoActivityCache.set(repo, activity);
+    return activity;
+  } catch (error) {
+    if (/not logged in|gh auth login/i.test(error.message)) nextLoginProbe = Date.now() + 30000;
+    const unavailable = { digest: '', issues: [], prs: [], ...cached, ts: Date.now(), unavailable: true };
+    repoActivityCache.set(repo, unavailable);
+    return unavailable;
   }
+}
+
+function formatIssueSummary(activity) {
+  const issues = activity.issues.map(i => '#' + i.number + ' ' + String(i.title).replace(/\s+/g, ' ').slice(0, 120));
+  if (activity.unavailable && !activity.digest) return 'GitHub issues and PRs unavailable. Do not assume there are none.';
+  const prefix = activity.unavailable ? 'GitHub unavailable. Last known ' : 'GitHub ';
+  return prefix + 'open issues (up to 8): ' + (issues.join(' | ') || 'none') +
+    ' | Open PRs (up to 5): ' + activity.prs.length;
 }
 
 module.exports = {
@@ -275,7 +282,8 @@ module.exports = {
   createGitHubIssue,
   listGitHubIssues,
   listUserRepos,
-  listOpenPrsWithFeedbackSync,
+  listOpenPrsWithFeedback,
   formatPrFeedbackLines,
-  getRepoActivityDigestSync,
+  getRepoActivity,
+  formatIssueSummary,
 };
