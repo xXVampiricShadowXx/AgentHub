@@ -38,7 +38,14 @@ function resolveWindowsCli(name, searchPath = process.env.PATH || '') {
   throw new Error('Cannot find an executable or npm installation for ' + name + ' on PATH.');
 }
 
-function runSpawn(command, args, { cwd, stdinText = '', timeoutMs = 300000, env = process.env, shell = false } = {}) {
+// Claude Code gives the programs it starts variables that belong to that one session. If an agent starts AgentHub
+// from such a session, drop them, or every CLI run uses that session's endpoint and sign-in instead of its own.
+function cliEnv(env = process.env) {
+  if (!env.CLAUDECODE) return env;
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/^(CLAUDE|ANTHROPIC)/i.test(name)));
+}
+
+function runSpawn(command, args, { cwd, stdinText = '', timeoutMs = 300000, env = cliEnv(), shell = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd, env, shell, windowsHide: true, detached: process.platform !== 'win32',

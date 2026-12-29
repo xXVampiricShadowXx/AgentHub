@@ -28,7 +28,8 @@ if (mode === 'hang') {
   process.stdin.on('data', (d) => chunks.push(d));
   process.stdin.on('end', () => {
     const stdin = Buffer.concat(chunks).toString('utf8');
-    fs.writeFileSync(process.env.FAKE_CLI_RECORD, JSON.stringify({ args, stdin, cwd: process.cwd() }));
+    const claudeVars = Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC)/i.test(name)).sort();
+    fs.writeFileSync(process.env.FAKE_CLI_RECORD, JSON.stringify({ args, stdin, claudeVars, cwd: process.cwd() }));
     if (args.includes('-o')) fs.writeFileSync(args[args.indexOf('-o') + 1], 'final message from file');
     process.stderr.write('note on stderr');
     process.stdout.write(mode === 'fail' ? 'Not logged in' : '{"actions":[]}');
@@ -168,6 +169,27 @@ for (const mode of ['turn', 'inspect', 'code']) {
       assert.equal(stdin, PROMPT);
     }));
 }
+
+test('a CLI run ignores the Claude Code session AgentHub was started from, but keeps your own settings', { timeout: 20000 }, () =>
+  withFakeClis('ok', async ({ cwd, record }) => {
+    const names = Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC)/i.test(name));
+    const before = Object.fromEntries([...names, 'CLAUDECODE', 'ANTHROPIC_BASE_URL'].map((name) => [name, process.env[name]]));
+    for (const name of names) delete process.env[name];
+    try {
+      process.env.ANTHROPIC_BASE_URL = 'http://proxy.example';
+      await runAgentCli(agentFor('claude'), PROMPT, { cwd, mode: 'turn' });
+      assert.deepEqual(record().claudeVars, ['ANTHROPIC_BASE_URL'], 'a setting made outside a session must be kept');
+
+      process.env.CLAUDECODE = '1';
+      await runAgentCli(agentFor('claude'), PROMPT, { cwd, mode: 'turn' });
+      assert.deepEqual(record().claudeVars, []);
+    } finally {
+      for (const [name, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }));
 
 test('runAgentCli reports a signed-out CLI as an error in every mode', { timeout: 20000 }, () =>
   withFakeClis('fail', async ({ cwd }) => {
