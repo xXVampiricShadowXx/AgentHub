@@ -557,6 +557,18 @@ async function executeJob(job, { localOnly = false, verify } = {}) {
   }
 }
 
+// A job stops with the server that ran it. Left as "running", its row would block new jobs for that project for good.
+function failInterruptedJobs() {
+  for (const { id, worktree_path: folder } of db.db.prepare("SELECT id, worktree_path FROM coding_jobs WHERE status = 'running'").all()) {
+    const edits = folder && fs.existsSync(folder) ? ` Its unfinished edits are still in ${folder}` : '';
+    db.updateCodingJob(id, {
+      status: 'failed',
+      log_summary: `AgentHub stopped while this job was running.${edits}`,
+      finished_at: new Date().toISOString(),
+    });
+  }
+}
+
 async function processQueue() {
   if (isRunningJob) return;
   isRunningJob = true;
@@ -574,6 +586,7 @@ async function processQueue() {
 module.exports = {
   enqueueCodingJob,
   runLocalCodingCheck,
+  failInterruptedJobs,
   processQueue,
   slugify,
   buildCodexExecArgs,

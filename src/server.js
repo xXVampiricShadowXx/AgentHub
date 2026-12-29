@@ -494,6 +494,7 @@ async function handleApi(req, res, urlObj) {
 
   if (method === 'POST' && pathname === '/api/runner/resume') {
     db.setSetting('runner_paused', 'false');
+    startQueues();
     const status = runner.getRunnerStatus();
     events.broadcast('runner_status', status);
     return sendJson(res, 200, { runner: status });
@@ -550,9 +551,29 @@ async function handleApi(req, res, urlObj) {
   return sendJson(res, 404, { error: 'Unknown API endpoint' });
 }
 
+// Any website open in a browser on this PC can send requests to a local port, and coding jobs run with permission
+// checks off. Accept only requests addressed to this server that no browser marks as coming from another site.
+const OWN_ADDRESSES = new Set(['127.0.0.1', 'localhost', HOST.toLowerCase()].map((name) => `${name}:${PORT}`));
+
+function isOwnRequest(req, isApi) {
+  const { host = '', origin } = req.headers;
+  if (!OWN_ADDRESSES.has(host.toLowerCase())) return false;
+  if (origin !== undefined && !OWN_ADDRESSES.has(origin.toLowerCase().replace(/^http:\/\//, ''))) return false;
+  // Browsers send no Origin with plain GETs such as image tags, but they do label them.
+  return !(isApi && req.headers['sec-fetch-site'] === 'cross-site');
+}
+
+function startQueues() {
+  coder.processQueue().catch(() => {});
+  subagents.processSubagentQueue().catch(() => {});
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const urlObj = new URL(req.url, `http://${HOST}:${PORT}`);
+    if (!isOwnRequest(req, urlObj.pathname.startsWith('/api/'))) {
+      return sendJson(res, 403, { error: 'AgentHub only accepts requests from its own page and from tools on this PC.' });
+    }
     if (urlObj.pathname.startsWith('/api/')) {
       await handleApi(req, res, urlObj);
     } else {
@@ -564,6 +585,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  coder.failInterruptedJobs();
+  subagents.failInterruptedRuns();
+  if (!db.getAllSettings().runner_paused) startQueues();
   runner.startHeartbeat();
   console.log(`AgentHub running at ${HOST}:${PORT}`);
   console.log(`SQLite DB: ${db.DB_PATH}`);

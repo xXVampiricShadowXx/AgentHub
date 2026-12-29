@@ -136,6 +136,17 @@ async function executeSubagent(run) {
   }
 }
 
+// Left as "running", these rows would count toward the parent's limit of three active subagents for good.
+function failInterruptedRuns() {
+  for (const { id } of db.db.prepare("SELECT id FROM subagent_runs WHERE status = 'running'").all()) {
+    db.updateSubagentRun(id, {
+      status: 'failed',
+      error: 'AgentHub stopped while this subagent was running.',
+      finished_at: new Date().toISOString(),
+    });
+  }
+}
+
 async function processSubagentQueue() {
   if (activeCount >= MAX_CONCURRENT) return;
   const queued = db.listSubagentRuns(30).filter((r) => r.status === 'queued').reverse();
@@ -153,6 +164,7 @@ async function processSubagentQueue() {
 
 module.exports = {
   enqueueSubagent,
+  failInterruptedRuns,
   processSubagentQueue,
   setOnCompleteHook,
 };
