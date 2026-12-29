@@ -279,6 +279,17 @@ function runCodingCli(agent, promptText, worktreePath) {
   return runAgentCli(agent, promptText, { mode: 'code', cwd: worktreePath });
 }
 
+// Anyone can open or comment on an issue in a public repo, and the agent that reads it runs with permission checks
+// off. Pass on only what people with access to the repo wrote.
+function trustedIssueText(issue, comments) {
+  const trusted = (item) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(item.author_association);
+  const { title, body } = issue;
+  return JSON.stringify({
+    ...(trusted(issue) ? { title, body } : { note: 'Opened by someone without access to this repo, so its text is left out.' }),
+    comments: comments.filter(trusted).map((comment) => ({ author: comment.user?.login, body: comment.body })),
+  });
+}
+
 function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
   if (!issueNumber || !repo) return null;
   try {
@@ -409,11 +420,8 @@ async function executeJob(job, { localOnly = false, verify } = {}) {
     let issueContext = '';
     if (job.issue_number) {
       try {
-        issueContext = runGhSync(
-          ['issue', 'view', String(job.issue_number), '--repo', repo, '--json', 'number,title,body,comments'],
-          repoPath,
-          15000
-        );
+        const read = (route) => JSON.parse(runGhSync(['api', `repos/${repo}/issues/${job.issue_number}${route}`], repoPath, 15000));
+        issueContext = trustedIssueText(read(''), read('/comments?per_page=100'));
       } catch {}
     }
 
@@ -587,6 +595,7 @@ module.exports = {
   enqueueCodingJob,
   runLocalCodingCheck,
   failInterruptedJobs,
+  trustedIssueText,
   processQueue,
   slugify,
   buildCodexExecArgs,
