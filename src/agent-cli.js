@@ -76,7 +76,8 @@ function runSpawn(command, args, { cwd, stdinText = '', timeoutMs = 300000, env 
       stdout = stdout.trim();
       stderr = stderr.trim();
       if (code !== 0) {
-        const detail = [stderr.slice(-600), stdout.slice(-400)].filter(Boolean).join('\n');
+        // Codex repeats the whole prompt before its reason, and the activity log keeps only the first 500 characters.
+        const detail = [stderr.slice(-450), stdout.slice(-400)].filter(Boolean).join('\n');
         const error = new Error('CLI exited with ' + (signal || 'code ' + code) + (detail ? ': ' + detail : ''));
         error.code = code;
         return reject(error);

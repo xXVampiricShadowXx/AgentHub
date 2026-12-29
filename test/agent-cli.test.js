@@ -31,7 +31,8 @@ if (mode === 'hang') {
     const claudeVars = Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC)/i.test(name)).sort();
     fs.writeFileSync(process.env.FAKE_CLI_RECORD, JSON.stringify({ args, stdin, claudeVars, cwd: process.cwd() }));
     if (args.includes('-o')) fs.writeFileSync(args[args.indexOf('-o') + 1], 'final message from file');
-    process.stderr.write('note on stderr');
+    process.stderr.write(mode === 'fail-after-echo' ? stdin.repeat(50) + 'You have hit your usage limit.' : 'note on stderr');
+    if (mode === 'fail-after-echo') return void (process.exitCode = 1);
     process.stdout.write(mode === 'fail' ? 'Not logged in' : '{"actions":[]}');
     process.exitCode = mode === 'fail' ? 1 : 0;
   });
@@ -106,6 +107,11 @@ test('runSpawn passes arguments, prompt and folder through unchanged', { timeout
 test('runSpawn rejects a non-zero exit and keeps what the CLI printed', { timeout: 20000 }, () =>
   withFakeClis('fail', ({ script, cwd }) =>
     assert.rejects(runSpawn(process.execPath, [script], { cwd, stdinText: PROMPT, timeoutMs: 15000 }), /Not logged in/)));
+
+test('the reason a CLI prints last still fits in the activity log', { timeout: 20000 }, () =>
+  withFakeClis('fail-after-echo', ({ script, cwd }) =>
+    assert.rejects(runSpawn(process.execPath, [script], { cwd, stdinText: PROMPT, timeoutMs: 15000 }), (err) =>
+      err.message.slice(0, 500).includes('hit your usage limit'))));
 
 test('runSpawn survives a CLI that exits before reading a large prompt', { timeout: 20000 }, () =>
   withFakeClis('exit-early', ({ script, cwd }) =>
