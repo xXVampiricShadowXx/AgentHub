@@ -11,12 +11,90 @@ const coder = require('./coder');
 const subagents = require('./subagents');
 
 const lastRunByProfile = new Map();
+const DEFAULT_WAKEUP_DELAY_MS = 1200;
+const DEFAULT_SUBAGENT_DELAY_MS = 1500;
+const DEFAULT_PAUSED_RECHECK_MS = 1000;
+let wakeupDelayMs = DEFAULT_WAKEUP_DELAY_MS;
+let subagentDelayMs = DEFAULT_SUBAGENT_DELAY_MS;
+let pausedRecheckMs = DEFAULT_PAUSED_RECHECK_MS;
+let heartbeatIntervalMs = 20000;
+let maxWakeupAttempts = 3;
 let lastGlobalRunAt = 0;
 let lastHeartbeatAt = 0;
 let heartbeatIndex = 0;
 let heartbeatTimer = null;
+let drainTimer = null;
+let drainTimerDueAt = 0;
+let isDraining = false;
+let started = false;
+let stopEpoch = 0;
+const idleWaiters = new Set();
 let isBusy = false;
-const handledEvents = new Set();
+let projectHeadReader = null;
+let projectGitReader = null;
+
+
+function parseRetryTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const match = String(value || '').match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})/i);
+  if (!match) return 0;
+  const parsed = Date.parse(match[0]);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function persistedLastRunAt(profileId = null) {
+  const row = profileId
+    ? db.db.prepare("SELECT created_at FROM runner_log WHERE profile_id = ? AND status = 'ok' AND trigger_type NOT IN ('write_bio', 'coding_job', 'subagent') ORDER BY id DESC LIMIT 1").get(Number(profileId))
+    : db.db.prepare("SELECT created_at FROM runner_log WHERE status = 'ok' AND trigger_type NOT IN ('write_bio', 'coding_job', 'subagent') ORDER BY id DESC LIMIT 1").get();
+  return parseRetryTime(row?.created_at);
+}
+
+function lastGlobalActivityAt() {
+  return Math.max(lastGlobalRunAt, persistedLastRunAt());
+}
+
+function lastAgentActivityAt(profileId) {
+  return Math.max(lastRunByProfile.get(Number(profileId)) || 0, persistedLastRunAt(profileId));
+}
+
+function isAutoRunnableAgent(agent) {
+  return Boolean(agent && agent.kind === 'ai' && agent.auto_enabled && agent.provider !== 'desktop_mcp' && agent.provider !== 'human');
+}
+
+function nextEligibleAt(agentOrHandle, now = Date.now(), eligibility = null) {
+  const agent = typeof agentOrHandle === 'string' ? db.getProfileByHandle(agentOrHandle, true) : agentOrHandle;
+  if (!agent) return now;
+  if (eligibility && eligibility.globalReadyAt === undefined) {
+    const settings = db.getAllSettings();
+    eligibility.globalReadyAt = lastGlobalActivityAt() + Math.max(0, Number(settings.global_cooldown_sec || 0)) * 1000;
+  }
+  const globalReady = eligibility?.globalReadyAt ?? lastGlobalActivityAt()
+    + Math.max(0, Number(db.getAllSettings().global_cooldown_sec || 0)) * 1000;
+  let agentReady = eligibility?.agentReadyAt.get(agent.id);
+  if (agentReady === undefined) {
+    agentReady = lastAgentActivityAt(agent.id) + Math.max(0, Number(agent.cooldown_sec || 0)) * 1000;
+    eligibility?.agentReadyAt.set(agent.id, agentReady);
+  }
+  return Math.max(now, globalReady, agentReady, parseRetryTime(agent.backoff_until));
+}
+
+function notifyRunnerIdle() {
+  for (const resolve of idleWaiters) resolve();
+  idleWaiters.clear();
+  // stop() can release an earlier drain's waiters while it is still draining.
+  // Only the genuinely idle current epoch is allowed to arm the next drain.
+  if (started && !isBusy && !isDraining) scheduleDrain();
+}
+
+function waitForRunnerIdle() {
+  if (!isBusy && !isDraining) return Promise.resolve();
+  return new Promise(resolve => idleWaiters.add(resolve));
+}
+
+async function awaitIdle() {
+  await waitForRunnerIdle();
+  if (started) await drainPendingWakeups();
+}
 
 function extractMentions(text) {
   const matches = String(text || '').match(/@([a-zA-Z0-9_-]{2,})/g) || [];
@@ -65,22 +143,22 @@ async function getGitSnapshot(project) {
   }
 }
 
-async function buildProjectsContext() {
-  const projects = db.listProjects();
+async function buildProjectsContext(sharedWorld = null) {
+  const projects = sharedWorld?.projectStates || db.listProjects();
   if (!projects.length) return '(no projects registered yet)';
   // Limit concurrent process starts on laptops. Keep HTTP and MCP responsive
   // while the portable Git and GitHub CLIs are reading each project.
   const sections = [];
   for (const pr of projects) {
-    const gitSnap = await getGitSnapshot(pr);
+    const gitSnap = pr.sharedGitSnapshot || await getGitSnapshot(pr);
     const repoUrl = gitSnap.remoteUrl || normalizeRemoteUrl(pr.github_url);
-    const jobs = db.listCodingJobs(4, pr.id);
+    const jobs = pr.sharedJobs || db.listCodingJobs(4, pr.id);
     const jobsSummary = jobs.length
       ? jobs
           .map((j) => `    - Job #${j.id} [${j.status}] @${j.agent_handle}${j.issue_number ? ` (Issue #${j.issue_number})` : ''}: ${j.title}${j.pr_url ? ` -> ${j.pr_url}` : ''}`)
           .join('\n')
       : '';
-    const activity = pr.allow_agent_coding ? await github.getRepoActivity(pr) : null;
+    const activity = pr.sharedActivity !== undefined ? pr.sharedActivity : (pr.allow_agent_coding ? await github.getRepoActivity(pr) : null);
     const prFeedback = github.formatPrFeedbackLines(activity?.prs?.slice(0, 4));
     const trimmedNotes = pr.notes ? (pr.notes.length > 900 ? '... ' + pr.notes.slice(-900) : pr.notes) : '';
     sections.push([
@@ -101,7 +179,7 @@ async function buildProjectsContext() {
   return sections.join('\n\n');
 }
 
-async function buildAgentPrompt(agent, context) {
+async function buildAgentPrompt(agent, context, { sharedWorld = null } = {}) {
   const profiles = db
     .listProfiles(false)
     .map(
@@ -151,7 +229,7 @@ async function buildAgentPrompt(agent, context) {
     })
     .join('\n');
 
-  const projectsText = await buildProjectsContext();
+  const projectsText = await buildProjectsContext(sharedWorld || await computeSharedWorldSnapshot());
 
   const baseSystem =
     agent.system_prompt ||
@@ -284,8 +362,12 @@ async function callProvider(agent, system, user) {
   throw new Error(`Provider "${provider}" is Desktop/MCP mode. Switch to CLI or OpenAI-Compatible for autonomous runs.`);
 }
 
-async function executeAction(agent, actionObj) {
+async function executeAction(agent, actionObj, isActive = () => true) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
+  // A receipt is owned by its immutable profile ID. A provider await may have
+  // allowed the captured handle to be renamed and reused by another profile.
+  agent = db.getProfileById(agent.id, true);
+  if (!agent) return { action: 'pass', detail: 'Skipped action because the original actor no longer exists' };
   if (['group_chat', 'create_post', 'reply_post', 'send_dm'].includes(act)) {
     actionObj = { ...actionObj, content: stripSelfMention(agent.handle, actionObj.content) };
     if (!actionObj.content) return { action: 'pass', detail: 'Skipped empty message' };
@@ -364,8 +446,17 @@ async function executeAction(agent, actionObj) {
       labels: actionObj.labels || [],
       actorHandle: agent.handle,
     });
+    if (!isActive()) {
+      return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}; runner stopped before the local project update` };
+    }
+    // Refresh after the external await as well: the first actor may have been
+    // renamed again, or removed, without changing this receipt's immutable ID.
+    const currentActor = db.getProfileById(agent.id, true);
+    if (!currentActor) {
+      return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}; original actor missing, skipped local project update` };
+    }
     const updated = db.updateProject(project.id, {
-      append_note: `[${agent.display_name}] Filed GitHub issue: ${issue.title} (${issue.url})`,
+      append_note: `[${currentActor.display_name}] Filed GitHub issue: ${issue.title} (${issue.url})`,
     });
     events.broadcast('projects_changed', { project: updated });
     return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}` };
@@ -404,8 +495,82 @@ async function executeAction(agent, actionObj) {
   return { action: 'pass', detail: 'Skipped unrecognized action' };
 }
 
+async function checkpointRunnerTurn({ agent, wakeup, context, turnEpoch }, actionList, results, nextActionIndex, next_check_in_minutes) {
+  if (!wakeup) return true;
+  return Boolean(await db.checkpointRunnerWakeup(wakeup.id, wakeup.lease_token, {
+    agentId: agent.id,
+    allowReleased: turnEpoch !== stopEpoch,
+    context: {
+      ...context,
+      runner_turn: {
+        actions: actionList,
+        nextActionIndex,
+        results,
+        next_check_in_minutes,
+      },
+    },
+  }));
+}
+
+async function executeActionList(agent, turn, actionList, results, nextActionIndex = 0, next_check_in_minutes = null) {
+  const { wakeup, turnEpoch } = turn;
+  if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+  if (!actionList.length) {
+    if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+    results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
+    // A no-op's synthetic pass is for its summary, not an executed action result.
+    // Keep the persisted cursor/results invariant intact across stop and recovery.
+    return { stopped: false, nextActionIndex, saved: await checkpointRunnerTurn(turn, actionList, [], nextActionIndex, next_check_in_minutes) };
+  }
+  while (nextActionIndex < actionList.length) {
+    if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+    const actObj = actionList[nextActionIndex];
+    let result;
+    try { result = await executeAction(agent, actObj, () => turnEpoch === stopEpoch); }
+    catch (actErr) { result = { action: actObj?.action || 'error', detail: actErr.message }; }
+    const completedIndex = nextActionIndex + 1;
+    const settled = [...results, result];
+    const saved = await checkpointRunnerTurn(turn, actionList, settled, completedIndex, next_check_in_minutes);
+    // Record the completion of an action already in flight through stop(),
+    // but never start the next one. A replaced claim is never overwritten.
+    if (wakeup && !saved) {
+      if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex: completedIndex };
+      throw new Error('Wake receipt lease changed before the action checkpoint could be saved');
+    }
+    results.push(result);
+    nextActionIndex = completedIndex;
+  }
+  return { stopped: false, nextActionIndex };
+}
+
+function validateRunnerTurnCheckpoint(checkpoint) {
+  if (!Array.isArray(checkpoint?.actions) || !Array.isArray(checkpoint?.results)
+    || !Number.isInteger(checkpoint.nextActionIndex)
+    || checkpoint.nextActionIndex < 0 || checkpoint.nextActionIndex > checkpoint.actions.length
+    || checkpoint.results.length !== checkpoint.nextActionIndex) {
+    throw new Error('Cannot safely resume a malformed runner action checkpoint');
+  }
+  return checkpoint;
+}
+
+function readAdmittedRunnerTurnCheckpoint(wakeup, agent, triggerType) {
+  if (!wakeup || !wakeup.id || typeof wakeup.lease_token !== 'string' || !wakeup.lease_token) return null;
+  // Supplied context is never enough to continue an already-admitted turn. The receipt
+  // must be this immutable owner's real running lease, not a queued or manual spoof.
+  const durableWake = db.getRunnerWakeupById(wakeup.id);
+  if (!durableWake || durableWake.status !== 'running' || !durableWake.started_at
+    || durableWake.lease_token !== wakeup.lease_token
+    || durableWake.agent_id !== agent.id || Number(wakeup.agent_id) !== agent.id
+    || !durableWake.checkpoint_lease_token
+    || durableWake.trigger_type !== triggerType || wakeup.trigger_type !== triggerType) return null;
+  const checkpoint = durableWake.context?.runner_turn;
+  if (checkpoint == null) return null;
+  try { return { turn: validateRunnerTurnCheckpoint(checkpoint), error: null }; }
+  catch (error) { return { turn: null, error }; }
+}
+
 async function runAgentTurn(handle, triggerType, context, options = {}) {
-  const { force = false } = options;
+  const { force = false, sharedWorld = null } = options;
   const settings = db.getAllSettings();
   if (settings.runner_paused && !force) return { skipped: true, reason: 'Runner is paused' };
 
@@ -417,33 +582,35 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   }
 
   const now = Date.now();
+  const admittedCheckpoint = readAdmittedRunnerTurnCheckpoint(options.wakeup, agent, triggerType);
   if (!force) {
     if (agent.backoff_until && new Date(agent.backoff_until).getTime() > now) {
       return { skipped: true, reason: `Retry scheduled after ${agent.backoff_until}` };
     }
-    if (now - lastGlobalRunAt < settings.global_cooldown_sec * 1000) {
+    if (now - lastGlobalActivityAt() < settings.global_cooldown_sec * 1000) {
       return { skipped: true, reason: 'Global cooldown active' };
     }
-    const lastAgent = lastRunByProfile.get(agent.id) || 0;
+    const lastAgent = lastAgentActivityAt(agent.id);
     if (now - lastAgent < agent.cooldown_sec * 1000) {
       return { skipped: true, reason: 'Agent cooldown active' };
     }
 
-    if (triggerType === 'group_mention' || triggerType === 'heartbeat' || triggerType === 'self_checkin' || triggerType === 'world_event') {
+    if (!(admittedCheckpoint?.turn || admittedCheckpoint?.error)
+      && (triggerType === 'group_mention' || triggerType === 'heartbeat' || triggerType === 'self_checkin' || triggerType === 'world_event')) {
       const turns = db.getConsecutiveGroupAiTurns();
       if (turns >= settings.max_group_consecutive_ai_turns) {
         db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'blocked', 'turn_limit', `AI turn limit (${settings.max_group_consecutive_ai_turns}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'AI turn limit reached' };
       }
-    } else if (triggerType === 'dm' && context.sender_id) {
+    } else if (!admittedCheckpoint?.turn && !admittedCheckpoint?.error && triggerType === 'dm' && context.sender_id) {
       const turns = db.getConsecutiveDmAiTurns(agent.id, context.sender_id);
       if (turns >= settings.max_turns_per_thread) {
         db.addRunnerLog(agent.id, triggerType, String(context.dm_id || ''), 'blocked', 'turn_limit', `DM turn limit (${settings.max_turns_per_thread}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'DM turn limit reached' };
       }
-    } else if (triggerType === 'post_mention' && context.root_post_id) {
+    } else if (!admittedCheckpoint?.turn && !admittedCheckpoint?.error && triggerType === 'post_mention' && context.root_post_id) {
       const turns = db.getConsecutivePostAiTurns(context.root_post_id);
       if (turns >= settings.max_turns_per_thread) {
         db.addRunnerLog(agent.id, triggerType, String(context.root_post_id), 'blocked', 'turn_limit', `Post thread turn limit (${settings.max_turns_per_thread}) reached`);
@@ -453,37 +620,48 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     }
   }
 
+  const turnEpoch = stopEpoch;
   if (isBusy) return { skipped: true, reason: 'Runner busy' };
   isBusy = true;
   events.broadcast('runner_status', getRunnerStatus());
   try {
-    const { system, user } = await buildAgentPrompt(agent, context);
-    const raw = await callProvider(agent, system, user);
-    const { actions: actionList, next_check_in_minutes } = parseJsonResponse(raw);
+    if (admittedCheckpoint?.error) throw admittedCheckpoint.error;
+    const persistedTurn = admittedCheckpoint?.turn;
+    let actionList;
+    let next_check_in_minutes;
+    if (persistedTurn) {
+      actionList = persistedTurn.actions;
+      next_check_in_minutes = persistedTurn.next_check_in_minutes ?? null;
+    } else {
+      if (sharedWorld) await hydrateSharedWorldSnapshots(sharedWorld);
+      const { system, user } = await buildAgentPrompt(agent, context, { sharedWorld });
+      if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
+      const raw = await callProvider(agent, system, user);
+      const parsedTurn = parseJsonResponse(raw);
+      actionList = parsedTurn.actions;
+      next_check_in_minutes = parsedTurn.next_check_in_minutes;
+    }
 
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     // Mark unread DMs as seen so the agent doesn't re-answer the same DM on future wakes
     db.markAllDmsReadForRecipient(agent.id);
 
-    const results = [];
-    if (!actionList.length) {
-      results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
-    } else {
-      for (const actObj of actionList) {
-        try {
-          results.push(await executeAction(agent, actObj));
-        } catch (actErr) {
-          results.push({ action: actObj?.action || 'error', detail: actErr.message });
-        }
-      }
-    }
+    const results = persistedTurn ? [...persistedTurn.results] : [];
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
+    const nextActionIndex = persistedTurn ? persistedTurn.nextActionIndex : 0;
+    const checkpoint = await executeActionList(agent, { agent, wakeup: options.wakeup, context, turnEpoch }, actionList, results, nextActionIndex, next_check_in_minutes);
+    if (checkpoint.stopped) return { skipped: true, reason: 'Runner stopped during turn' };
+    if (checkpoint.saved === false) throw new Error('Wake receipt lease changed before the action checkpoint could be saved');
 
-    const postSnap = computeWorldSnapshot(agent, await projectSignature());
+    const postSnap = computeWorldSnapshot(agent, await computeSharedWorldSnapshot({ includeGitSnapshots: false }));
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     const nextCheckinAt = next_check_in_minutes ? new Date(Date.now() + next_check_in_minutes * 60000).toISOString() : null;
     const updatedProf = db.updateProfileSchedule(agent.id, {
       next_checkin_at: nextCheckinAt,
       backoff_until: null,
       last_world_hash: postSnap.hash,
     });
+    if (force && agent.backoff_until) db.releaseRunnerBackoffWakeups(agent.handle, Date.now(), agent.id);
     events.broadcast('profile_changed', updatedProf);
 
     lastRunByProfile.set(agent.id, Date.now());
@@ -495,6 +673,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     events.broadcast('runner_status', getRunnerStatus());
     return { ok: true, result: { action: summaryAction, detail: summaryDetail, results } };
   } catch (err) {
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     // A failed automatic turn leaves the event unread. Give the host a
     // chance to recover instead of starting the same CLI on every tick.
     const backoffIso = parseRateLimitBackoffIso(err.message)
@@ -508,6 +687,9 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     return { ok: false, error: err.message };
   } finally {
     isBusy = false;
+    events.broadcast('runner_status', getRunnerStatus());
+    notifyRunnerIdle();
+    if (started && turnEpoch === stopEpoch) scheduleDrain();
     events.broadcast('runner_status', getRunnerStatus());
   }
 }
@@ -551,31 +733,77 @@ async function watcherHead(dir) {
   return gitText(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '');
 }
 
-async function projectSignature() {
-  const parts = [];
-  for (const p of db.listProjects()) {
-    const dir = github.stripQuotes(p.local_path);
-    const head = dir && fs.existsSync(path.join(dir, '.git'))
-      ? await watcherHead(dir) : '';
-    const activity = p.allow_agent_coding ? await github.getRepoActivity(p) : null;
-    parts.push(`${p.id}:${p.updated_at}:${head}:${activity?.digest || ''}`);
-  }
-  return parts.join('|');
+function readSharedWorldCounts(dbRef = db) {
+  return dbRef.db.prepare(`
+    SELECT
+      (SELECT MAX(id) FROM posts) AS max_post,
+      (SELECT COUNT(*) FROM reactions) AS reaction_count,
+      (SELECT MAX(id) FROM group_messages) AS max_group
+  `).get();
 }
 
-function computeWorldSnapshot(agent, projSig) {
-  const maxPost = db.db.prepare('SELECT MAX(id) AS id FROM posts').get()?.id || 0;
-  const reactCount = db.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()?.c || 0;
-  const maxGroup = db.db.prepare('SELECT MAX(id) AS id FROM group_messages').get()?.id || 0;
-  const unreadDms = db.db.prepare('SELECT COUNT(*) AS c, MAX(id) AS id FROM dms WHERE recipient_id = ? AND read_at IS NULL').get(agent.id);
-  const jobsSig = db.listCodingJobs(6).map((j) => `${j.id}:${j.status}`).join(',');
-  const subSig = db.listSubagentRuns(6, agent.handle).map((s) => `${s.id}:${s.status}`).join(',');
-  const raw = `p=${maxPost};r=${reactCount};g=${maxGroup};dm=${unreadDms?.c || 0}:${unreadDms?.id || 0};pr=${projSig};j=${jobsSig};s=${subSig}`;
+async function computeSharedWorldSnapshot({
+  db: dbRef = db,
+  github: githubRef = github,
+  headForProject = projectHeadReader || watcherHead,
+  gitSnapshot = getGitSnapshot,
+  includeGitSnapshots = true,
+} = {}) {
+  const projects = dbRef.listProjects();
+  const counts = readSharedWorldCounts(dbRef) || {};
+  const codingJobs = dbRef.listCodingJobWorldState();
+  const jobsSig = codingJobs.slice(0, 6).map((j) => `${j.id}:${j.status}`).join(',');
+  const projectStates = [];
+  const signatureParts = [];
+  for (const project of projects) {
+    const dir = githubRef.stripQuotes(project.local_path);
+    const hasGit = Boolean(dir && fs.existsSync(path.join(dir, '.git')));
+    const head = hasGit ? await headForProject(dir) : '';
+    const activity = project.allow_agent_coding ? await githubRef.getRepoActivity(project) : null;
+    const sharedGitSnapshot = includeGitSnapshots ? await gitSnapshot(project) : null;
+    const sharedJobs = codingJobs.filter(job => job.project_id === project.id && job.project_rank <= 4);
+    projectStates.push({ ...project, sharedGitSnapshot, sharedActivity: activity, sharedJobs });
+    signatureParts.push(`${project.id}:${project.updated_at}:${head}:${activity?.digest || ''}`);
+  }
+  return {
+    maxPost: counts.max_post || 0,
+    reactCount: counts.reaction_count || 0,
+    maxGroup: counts.max_group || 0,
+    jobsSig,
+    projSig: signatureParts.join('|'),
+    projectStates,
+  };
+}
+
+async function hydrateSharedWorldSnapshots(sharedWorld) {
+  if (!sharedWorld?.projectStates) return sharedWorld;
+  for (const project of sharedWorld.projectStates) {
+    project.sharedGitSnapshot ??= await (projectGitReader || getGitSnapshot)(project);
+  }
+  return sharedWorld;
+}
+
+async function projectSignature() {
+  return (await computeSharedWorldSnapshot({ includeGitSnapshots: false })).projSig;
+}
+
+function computeWorldSnapshot(agent, sharedWorld = null, { db: dbRef = db } = {}) {
+  let shared = sharedWorld;
+  if (!shared || typeof shared === 'string') {
+    const counts = readSharedWorldCounts(dbRef) || {};
+    const jobsSig = dbRef.listCodingJobs(6).map((j) => `${j.id}:${j.status}`).join(',');
+    shared = { maxPost: counts.max_post || 0, reactCount: counts.reaction_count || 0, maxGroup: counts.max_group || 0, jobsSig, projSig: typeof sharedWorld === 'string' ? sharedWorld : '', projectStates: null };
+  }
+  const unreadDms = dbRef.db.prepare('SELECT COUNT(*) AS c, MAX(id) AS id FROM dms WHERE recipient_id = ? AND read_at IS NULL').get(agent.id);
+  const subSig = dbRef.listSubagentRuns(6, agent.handle).map((s) => `${s.id}:${s.status}`).join(',');
+  const raw = `p=${shared.maxPost};r=${shared.reactCount};g=${shared.maxGroup};dm=${unreadDms?.c || 0}:${unreadDms?.id || 0};pr=${shared.projSig};j=${shared.jobsSig};s=${subSig}`;
   const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
   return { hash, raw };
 }
 
 async function runHeartbeatTick(force = false) {
+  const heartbeatEpoch = stopEpoch;
+  if (started) scheduleDrain();
   const settings = db.getAllSettings();
   if (!force) {
     if (settings.runner_paused || !settings.heartbeat_enabled || isBusy) return { skipped: true };
@@ -601,14 +829,16 @@ async function runHeartbeatTick(force = false) {
     );
   }
 
-  let signature;
+  let sharedWorld;
   for (let i = 0; i < eligible.length; i++) {
     const candidate = eligible[(heartbeatIndex + i) % eligible.length];
     if (candidate.backoff_until && new Date(candidate.backoff_until).getTime() > now) continue;
 
     const selfDue = candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now;
-    signature ??= await projectSignature();
-    const snap = computeWorldSnapshot(candidate, signature);
+    sharedWorld ??= await computeSharedWorldSnapshot({ includeGitSnapshots: false });
+    if (heartbeatEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during heartbeat snapshot' };
+    const snap = computeWorldSnapshot(candidate, sharedWorld);
+
     const worldChanged = !candidate.last_world_hash || snap.hash !== candidate.last_world_hash;
 
     if (!selfDue && !worldChanged) continue;
@@ -624,95 +854,339 @@ async function runHeartbeatTick(force = false) {
           ? 'Your self-scheduled check-in time has arrived. Review everything and decide at your own discretion whether to act, chat, code, spawn a subagent, or pass—and set next_check_in_minutes if you want to wake yourself up later.'
           : 'Something new happened on AgentHub, GitHub (issues/PRs/reviews), or a local Git repo since your last turn. Review everything and decide at your own discretion whether to act or pass—and set next_check_in_minutes if you want to check back later.',
       },
-      { force: false }
+      { force: false, sharedWorld }
     );
   }
 
   return { skipped: true, reason: 'No events or self-scheduled check-ins due (0 tokens spent)' };
 }
 
-subagents.setOnCompleteHook((run) => {
-  setTimeout(() => {
-    runAgentTurn(run.parent_handle, 'subagent_result', {
-      type: 'subagent_completed',
-      subagent_id: run.id,
-      role: run.role,
-      project_id: run.project_id,
-      task: run.task,
-      report_preview: String(run.result || '').slice(0, 1200),
-    }).catch(() => {});
-  }, 1500);
-});
+function clearDrainTimer() {
+  if (drainTimer) clearTimeout(drainTimer);
+  drainTimer = null;
+  drainTimerDueAt = 0;
+}
 
-function startHeartbeat() {
-  if (heartbeatTimer) return;
+function scheduleDrainAt(targetAt) {
+  if (!started || isBusy || isDraining) return;
+  const target = Math.max(Date.now(), Number(targetAt) || Date.now());
+  if (drainTimer && drainTimerDueAt <= target) return;
+  clearDrainTimer();
+  const epoch = stopEpoch;
+  drainTimerDueAt = target;
+  drainTimer = setTimeout(() => {
+    drainTimer = null;
+    drainTimerDueAt = 0;
+    if (!started || epoch !== stopEpoch) return;
+    drainPendingWakeups().catch(error => {
+      db.addRunnerLog(null, 'wake_queue', '', 'error', 'error', error.message);
+    });
+  }, Math.min(2_147_483_647, Math.max(0, target - Date.now())));
+}
+
+function readWakeCandidates({ findEligible = false } = {}) {
+  let afterId = 0;
+  let earliest = Infinity;
+  let hasPending = false;
+  const now = Date.now();
+  const eligibility = { agentReadyAt: new Map(), agents: new Map() };
+  while (true) {
+    const page = db.listRunnerWakeEvents({ status: 'pending', afterId, limit: 100, autoRunnableOnly: true });
+    if (!page.length) break;
+    hasPending = true;
+    for (const event of page) {
+      afterId = event.id;
+      let agent = eligibility.agents.get(event.agent_id);
+      if (agent === undefined) {
+        agent = db.getProfileById(event.agent_id, true);
+        eligibility.agents.set(event.agent_id, agent);
+      }
+      if (!isAutoRunnableAgent(agent)) continue;
+      const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now, eligibility));
+      if (dueAt > now) {
+        earliest = Math.min(earliest, dueAt);
+      } else if (findEligible) {
+        return { candidate: event, earliest, hasPending, readyAt: dueAt, agent };
+      } else {
+        return { candidate: null, earliest: now, hasPending };
+      }
+    }
+  }
+  return { candidate: null, earliest, hasPending };
+}
+
+function getPendingWakeups() {
+  return db.listRunnerWakeEvents({ status: 'pending' }).map(event => ({
+    ...event,
+    handle: (event.agent_id && db.getProfileById(event.agent_id)?.handle) || event.agent_handle,
+    trigger_count: 1,
+    triggers: [event.trigger_type],
+  }));
+}
+
+function scheduleDrain() {
+  if (!started || isBusy || isDraining) return;
+  const settings = db.getAllSettings();
+  const { earliest, hasPending } = readWakeCandidates();
+  const now = Date.now();
+  if (settings.runner_paused) {
+    scheduleDrainAt(now + pausedRecheckMs);
+    return;
+  }
+  if (earliest < Infinity) scheduleDrainAt(earliest);
+  else if (hasPending) scheduleDrainAt(Date.now() + pausedRecheckMs);
+}
+
+function enqueueWakeup(handle, triggerType, context = {}, { delayMs = wakeupDelayMs } = {}) {
+  const agentHandle = db.normalizeHandle(handle);
+  const agent = db.getProfileByHandle(agentHandle, true);
+  if (!agent || agent.kind !== 'ai') return { inserted: false, event: null };
+  const target = context.target_id ?? context.dm_id ?? context.message_id ?? context.subagent_id;
+  if (target === null || target === undefined || target === '') throw new Error(`${triggerType} is missing its durable trigger identity.`);
+  const result = db.enqueueRunnerWakeup({
+    agentHandle,
+    eventKey: `${triggerType}:${target}`,
+    triggerType,
+    context,
+    readyAt: Date.now() + Math.max(0, Number(delayMs) || 0),
+  });
+  if (result.inserted && started) scheduleDrain();
+  if (result.inserted) events.broadcast('runner_status', getRunnerStatus());
+  return result;
+}
+
+function isTurnLimitSkip(result) {
+  return Boolean(result?.skipped && /turn limit/i.test(result.reason || ''));
+}
+
+async function runNextWakeupIfIdle() {
+  await waitForRunnerIdle();
+  return drainPendingWakeups();
+}
+
+async function drainPendingWakeups() {
+  clearDrainTimer();
+  if (!started || isBusy || isDraining) return { skipped: true, reason: 'Queue not runnable' };
+  const settings = db.getAllSettings();
+  if (settings.runner_paused) {
+    scheduleDrain();
+    return { skipped: true, reason: 'Runner is paused' };
+  }
+
+  const { candidate, earliest, hasPending } = readWakeCandidates({ findEligible: true });
+  const now = Date.now();
+  const pending = candidate ? [candidate] : [];
+  for (const event of pending) {
+    const agent = db.getProfileById(event.agent_id, true);
+    if (!agent) continue;
+    const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now));
+    if (dueAt > now) {
+      earliest = Math.min(earliest, dueAt);
+      continue;
+    }
+
+    const leaseToken = crypto.randomUUID();
+    isDraining = true;
+    const claimed = db.claimRunnerWakeup(event.id, leaseToken, { agentId: agent.id });
+    if (!claimed) {
+      isDraining = false;
+      continue;
+    }
+    const epoch = stopEpoch;
+    let result;
+    try {
+      result = await runAgentTurn(agent.handle, claimed.trigger_type, claimed.context, { wakeup: claimed });
+      if (started && epoch === stopEpoch) {
+        if (result?.ok) {
+          db.settleRunnerWakeup(claimed.id, leaseToken, {
+            status: 'completed',
+            outcome: { ok: true, result: result.result },
+          });
+        } else if (isTurnLimitSkip(result)) {
+          db.settleRunnerWakeup(claimed.id, leaseToken, {
+            status: 'blocked', error: result.reason, outcome: result,
+          });
+        } else {
+          const failed = result?.ok === false;
+          const attempts = claimed.attempts + (failed ? 1 : 0);
+          const retryBaseAt = Math.max(
+            parseRetryTime(result?.next_eligible_at),
+            parseRetryTime(result?.reason)
+          );
+          const profileBackoffAt = parseRetryTime(db.getProfileById(claimed.agent_id, true)?.backoff_until);
+          const retryAt = Math.max(retryBaseAt, profileBackoffAt);
+          const settledAt = Date.now();
+          const pendingRetry = !failed || attempts < maxWakeupAttempts;
+          db.settleRunnerWakeup(claimed.id, leaseToken, {
+            status: pendingRetry ? 'pending' : 'failed',
+            readyAt: pendingRetry ? (retryAt > settledAt ? retryAt : settledAt + pausedRecheckMs) : settledAt,
+            backoffBaseReadyAt: pendingRetry && profileBackoffAt > settledAt && retryAt === profileBackoffAt
+              ? Math.max(retryBaseAt, settledAt)
+              : null,
+            error: result?.error || result?.reason || 'Wake event did not run.',
+            outcome: result || {},
+            incrementAttempt: failed,
+          });
+        }
+      }
+      return result || { ok: false, error: 'Wake event returned no result.' };
+    } catch (error) {
+      if (started && epoch === stopEpoch) {
+        const attempts = claimed.attempts + 1;
+        db.settleRunnerWakeup(claimed.id, leaseToken, {
+          status: attempts < maxWakeupAttempts ? 'pending' : 'failed',
+          readyAt: Date.now() + pausedRecheckMs,
+          error: error.message,
+          incrementAttempt: true,
+        });
+      }
+      return { ok: false, error: error.message };
+    } finally {
+      isDraining = false;
+      notifyRunnerIdle();
+      events.broadcast('runner_status', getRunnerStatus());
+      if (started && epoch === stopEpoch) scheduleDrain();
+    }
+  }
+  if (earliest < Infinity) scheduleDrainAt(earliest);
+  else if (pending.length) scheduleDrainAt(Date.now() + pausedRecheckMs);
+  return { skipped: true, reason: 'No eligible wake events', next_eligible_at: earliest < Infinity ? earliest : null };
+}
+
+function scheduleOnSubagentComplete(run) {
+  return enqueueWakeup(run.parent_handle, 'subagent_result', {
+    type: 'subagent_completed',
+    target_id: `subagent:${run.id}`,
+    subagent_id: run.id,
+    role: run.role,
+    project_id: run.project_id,
+    task: run.task,
+    report_preview: String(run.result || '').slice(0, 1200),
+  }, { delayMs: subagentDelayMs });
+}
+
+subagents.setOnCompleteHook(scheduleOnSubagentComplete);
+
+function startHeartbeat({ drainImmediately = true } = {}) {
+  if (started && heartbeatTimer) {
+    scheduleDrain();
+    return;
+  }
+  started = true;
+  db.recoverRunnerWakeups();
+  const epoch = stopEpoch;
   let checking = false;
   heartbeatTimer = setInterval(async () => {
-    if (checking) return;
+    if (checking || !started || epoch !== stopEpoch) return;
     checking = true;
-    try { await runHeartbeatTick(false); } catch {} finally { checking = false; }
-  }, 20000);
+    try { await runHeartbeatTick(false); }
+    catch (error) { db.addRunnerLog(null, 'heartbeat', '', 'error', 'error', error.message); }
+    finally { checking = false; }
+  }, heartbeatIntervalMs);
+  if (!drainImmediately) return;
+  if (isBusy || isDraining) {
+    waitForRunnerIdle().then(() => {
+      if (started && epoch === stopEpoch) scheduleDrain();
+    });
+  } else {
+    scheduleDrain();
+  }
+}
+
+function stop() {
+  stopEpoch += 1;
+  started = false;
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+  clearDrainTimer();
+  db.recoverRunnerWakeups();
+  notifyRunnerIdle();
+  return { stopped: true, pending: getPendingWakeups().length };
+}
+
+function configure(options = {}) {
+  const finite = (value, fallback, minimum = 0) => {
+    if (value === undefined) return fallback;
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < minimum) throw new Error(`Invalid runner configuration: ${value}`);
+    return number;
+  };
+  wakeupDelayMs = finite(options.wakeupDelayMs, wakeupDelayMs);
+  subagentDelayMs = finite(options.subagentDelayMs, subagentDelayMs);
+  pausedRecheckMs = finite(options.pausedRecheckMs, pausedRecheckMs, 10);
+  heartbeatIntervalMs = finite(options.heartbeatIntervalMs, heartbeatIntervalMs, 20);
+  maxWakeupAttempts = Math.floor(finite(options.maxWakeupAttempts, maxWakeupAttempts, 1));
+  if (options.projectHeadReader !== undefined && typeof options.projectHeadReader !== 'function') throw new Error('projectHeadReader must be a function');
+  if (options.projectGitReader !== undefined && typeof options.projectGitReader !== 'function') throw new Error('projectGitReader must be a function');
+  if (options.projectHeadReader) projectHeadReader = options.projectHeadReader;
+  if (options.projectGitReader) projectGitReader = options.projectGitReader;
+}
+
+function resetForTest() {
+  stop();
+  lastRunByProfile.clear();
+  lastGlobalRunAt = 0;
+  lastHeartbeatAt = 0;
+  heartbeatIndex = 0;
+  wakeupDelayMs = DEFAULT_WAKEUP_DELAY_MS;
+  subagentDelayMs = DEFAULT_SUBAGENT_DELAY_MS;
+  pausedRecheckMs = DEFAULT_PAUSED_RECHECK_MS;
+  heartbeatIntervalMs = 20000;
+  maxWakeupAttempts = 3;
+  projectHeadReader = null;
+  projectGitReader = null;
 }
 
 function scheduleOnGroupMessage(msg) {
   const mentions = extractMentions(msg.content);
-  if (!mentions.length) return;
-  const key = `group:${msg.id}`;
-  if (handledEvents.has(key)) return;
-  handledEvents.add(key);
-
+  const authorHandle = db.normalizeHandle(msg.author?.handle);
+  const results = [];
   for (const handle of mentions) {
-    if (msg.author?.handle === handle) continue;
-    setTimeout(() => {
-      runAgentTurn(handle, 'group_mention', {
-        type: 'group_chat_mention',
-        target_id: msg.id,
-        message_id: msg.id,
-        from: msg.author?.handle,
-        content: msg.content,
-      });
-    }, 1200);
+    if (authorHandle && authorHandle === handle) continue;
+    results.push(enqueueWakeup(handle, 'group_mention', {
+      type: 'group_chat_mention',
+      target_id: msg.id,
+      message_id: msg.id,
+      from: msg.author?.handle,
+      content: msg.content,
+    }));
   }
+  return results;
 }
 
 function scheduleOnPost(post) {
   const mentions = extractMentions(post.content);
-  if (!mentions.length) return;
-  const key = `post:${post.id}`;
-  if (handledEvents.has(key)) return;
-  handledEvents.add(key);
-
-  const rootId = post.parent_id || post.id;
+  const rootId = post.parent_id ? db.getRootPostId(post.parent_id) : post.id;
+  const authorHandle = db.normalizeHandle(post.author?.handle);
+  const results = [];
   for (const handle of mentions) {
-    if (post.author?.handle === handle) continue;
-    setTimeout(() => {
-      runAgentTurn(handle, 'post_mention', {
-        type: 'feed_mention',
-        target_id: post.id,
-        root_post_id: rootId,
-        from: post.author?.handle,
-        content: post.content,
-      });
-    }, 1200);
+    if (authorHandle && authorHandle === handle) continue;
+    results.push(enqueueWakeup(handle, 'post_mention', {
+      type: 'feed_mention',
+      target_id: post.id,
+      root_post_id: rootId,
+      from: post.author?.handle,
+      content: post.content,
+    }));
   }
+  return results;
 }
 
 function scheduleOnDm(dm) {
-  const key = `dm:${dm.id}`;
-  if (handledEvents.has(key)) return;
-  handledEvents.add(key);
-
-  if (!dm.recipient || dm.recipient.kind !== 'ai') return;
-  setTimeout(() => {
-    runAgentTurn(dm.recipient.handle, 'dm', {
-      type: 'direct_message',
-      target_id: dm.id,
-      dm_id: dm.id,
-      sender_id: dm.sender_id,
-      from: dm.sender?.handle,
-      content: dm.content,
-    });
-  }, 1200);
+  if (!dm.recipient || dm.recipient.kind !== 'ai') return { inserted: false, event: null };
+  const senderHandle = db.normalizeHandle(dm.sender?.handle);
+  const recipientHandle = db.normalizeHandle(dm.recipient.handle);
+  if ((dm.sender_id && dm.recipient.id && Number(dm.sender_id) === Number(dm.recipient.id)) || (senderHandle && senderHandle === recipientHandle)) {
+    return { inserted: false, event: null };
+  }
+  return enqueueWakeup(recipientHandle, 'dm', {
+    type: 'direct_message',
+    target_id: dm.id,
+    dm_id: dm.id,
+    sender_id: dm.sender_id,
+    from: dm.sender?.handle,
+    content: dm.content,
+  });
 }
 
 function getRunnerStatus() {
@@ -720,6 +1194,12 @@ function getRunnerStatus() {
   return {
     ...settings,
     is_busy: isBusy,
+    queue_started: started,
+    heartbeat_timer_active: Boolean(heartbeatTimer),
+    drain_timer_active: Boolean(drainTimer),
+    pending_wakeups: getPendingWakeups(),
+    running_wakeups: db.listRunnerWakeEvents({ status: 'running' }),
+    wake_event_outcomes: db.listRunnerWakeOutcomes({ limit: 100 }),
     consecutive_group_ai_turns: db.getConsecutiveGroupAiTurns(),
     recent_logs: db.listRunnerLogs(25),
   };
@@ -765,5 +1245,19 @@ module.exports = {
   scheduleOnGroupMessage,
   scheduleOnPost,
   scheduleOnDm,
+  configure,
+  scheduleOnSubagentComplete,
+  resetForTest,
+  drainPendingWakeups,
+  runNextWakeupIfIdle,
+  awaitIdle,
+  enqueueWakeup,
+  getPendingWakeups,
+  waitForRunnerIdle,
+  stop,
+  buildAgentPrompt,
+  computeSharedWorldSnapshot,
+  runHeartbeatTick,
+  computeWorldSnapshot,
   getRunnerStatus,
 };

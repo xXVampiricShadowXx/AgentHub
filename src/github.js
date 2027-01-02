@@ -166,19 +166,36 @@ async function listUserRepos(limit = 50) {
 }
 
 const prFeedbackCache = new Map();
+const PR_FEEDBACK_MIN_FETCH = 5;
+const PR_FEEDBACK_TTL_MS = 60_000;
 
-async function listOpenPrsWithFeedback(project, limit = 5, requireFresh = false) {
+function cachedPrsForLimit(cache, limit) {
+  if (!cache) return null;
+  if (!cache.complete && cache.prs.length < limit) return null;
+  return cache.prs.slice(0, limit);
+}
+
+function clearPrFeedbackCache() {
+  prFeedbackCache.clear();
+}
+
+async function listOpenPrsWithFeedback(project, limit = 5, requireFresh = false, { now = Date.now, gh = runGh } = {}) {
   const repo = resolveRepoForProject(project);
   if (!repo) return [];
-  const cacheKey = `${repo}:${limit}`;
+  const requestedLimit = Math.max(1, Math.floor(Number(limit) || PR_FEEDBACK_MIN_FETCH));
+  const fetchLimit = Math.max(requestedLimit, PR_FEEDBACK_MIN_FETCH);
+  const cacheKey = repo;
   const cached = prFeedbackCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 60000) return cached.prs;
+  if (cached && now() - cached.ts < PR_FEEDBACK_TTL_MS) {
+    const cachedPrs = cachedPrsForLimit(cached, requestedLimit);
+    if (cachedPrs) return cachedPrs;
+  }
 
   try {
     const cleanPath = stripQuotes(project.local_path);
     const cwd = cleanPath && fs.existsSync(cleanPath) ? cleanPath : process.cwd();
-    const raw = await runGh(
-      ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
+    const raw = await gh(
+      ['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(fetchLimit), '--json', 'number,title,url,headRefName,reviewDecision,comments,reviews'],
       cwd
     );
     const prs = (raw ? JSON.parse(raw) : []).map((pr) => {
@@ -212,11 +229,11 @@ async function listOpenPrsWithFeedback(project, limit = 5, requireFresh = false)
         feedback: feedback.slice(-5),
       };
     });
-    prFeedbackCache.set(cacheKey, { ts: Date.now(), prs });
-    return prs;
+    prFeedbackCache.set(cacheKey, { ts: now(), prs, complete: prs.length < fetchLimit });
+    return prs.slice(0, requestedLimit);
   } catch (error) {
     if (requireFresh) throw error;
-    return cached ? cached.prs : [];
+    return cached ? cached.prs.slice(0, requestedLimit) : [];
   }
 }
 
@@ -283,6 +300,7 @@ module.exports = {
   listGitHubIssues,
   listUserRepos,
   listOpenPrsWithFeedback,
+  clearPrFeedbackCache,
   formatPrFeedbackLines,
   getRepoActivity,
   formatIssueSummary,

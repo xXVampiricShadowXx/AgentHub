@@ -4,9 +4,9 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'agenthub.db');
+const DB_PATH = process.env.AGENTHUB_DB_PATH || path.join(DATA_DIR, 'agenthub.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+if (DB_PATH !== ':memory:') fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 const db = new DatabaseSync(DB_PATH);
 // The server, desktop MCP clients and CLIs can open the same DB at once.
@@ -147,12 +147,36 @@ function initSchema() {
       finished_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS runner_wake_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_key TEXT NOT NULL UNIQUE,
+      agent_handle TEXT NOT NULL,
+      agent_id INTEGER,
+      event_identity TEXT NOT NULL DEFAULT '',
+      trigger_type TEXT NOT NULL,
+      context_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed', 'blocked')),
+      ready_at INTEGER NOT NULL,
+      backoff_base_ready_at INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      lease_token TEXT,
+      checkpoint_lease_token TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      outcome TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id);
     CREATE INDEX IF NOT EXISTS idx_dms_pair ON dms(sender_id, recipient_id);
     CREATE INDEX IF NOT EXISTS idx_group_created ON group_messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_notif_recipient ON notifications(recipient_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_coding_jobs_project ON coding_jobs(project_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_subagent_parent ON subagent_runs(parent_handle, created_at);
+    CREATE INDEX IF NOT EXISTS idx_runner_wake_pending ON runner_wake_events(status, ready_at, id);
+    CREATE INDEX IF NOT EXISTS idx_runner_wake_agent ON runner_wake_events(agent_handle, status, id);
   `);
   try { db.exec("ALTER TABLE projects ADD COLUMN github_url TEXT NOT NULL DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE projects ADD COLUMN allow_agent_coding INTEGER NOT NULL DEFAULT 0"); } catch {}
@@ -160,6 +184,72 @@ function initSchema() {
   try { db.exec("ALTER TABLE profiles ADD COLUMN next_checkin_at TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN backoff_until TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN last_world_hash TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN backoff_base_ready_at INTEGER"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN checkpoint_lease_token TEXT"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN agent_id INTEGER"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN event_identity TEXT NOT NULL DEFAULT ''"); } catch {}
+  migrateRunnerWakeIdentities();
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_runner_wake_agent_identity
+      ON runner_wake_events(agent_id, event_identity)
+      WHERE agent_id IS NOT NULL AND event_identity <> '';
+    CREATE INDEX IF NOT EXISTS idx_runner_wake_agent_id
+      ON runner_wake_events(agent_id, status, id);
+  `);
+}
+
+// Handles can change before an upgrade, so never infer old receipt ownership
+// from the profile currently occupying the handle. A persisted DM recipient
+// is immutable evidence. Other rows stay pending but quarantined rather than
+// risking delivery to a different agent. Conflicting historical ownership is
+// also quarantined so adding the dedup index cannot fail on legacy rows.
+function migrateRunnerWakeIdentities() {
+  const rows = db.prepare(`SELECT id, event_key, agent_handle, agent_id, event_identity, trigger_type, context_json
+    FROM runner_wake_events ORDER BY id ASC`).all();
+  if (!rows.length) return;
+  const dmRecipient = db.prepare('SELECT recipient_id FROM dms WHERE id = ?');
+  const update = db.prepare('UPDATE runner_wake_events SET event_identity = ?, agent_id = ? WHERE id = ?');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const ownership = new Map();
+    const candidates = rows.map(row => {
+      const prefix = `${row.agent_handle}:`;
+      const identity = row.event_identity || (row.event_key.startsWith(prefix) ? row.event_key.slice(prefix.length) : '');
+      let agentId = row.agent_id === null || row.agent_id === undefined ? null : Number(row.agent_id);
+      if (!agentId && identity && row.trigger_type === 'dm') {
+        try {
+          const context = JSON.parse(row.context_json);
+          const dmId = Number(context.dm_id);
+          if (Number.isInteger(dmId) && dmId > 0) agentId = dmRecipient.get(dmId)?.recipient_id || null;
+        } catch { /* Unreadable legacy context cannot identify a recipient. */ }
+      }
+      const candidate = { id: row.id, identity, agentId };
+      if (agentId && identity) {
+        const key = `${agentId}:${identity}`;
+        const owners = ownership.get(key) || [];
+        owners.push(row.id);
+        ownership.set(key, owners);
+      }
+      return candidate;
+    });
+    const quarantined = new Set();
+    for (const ids of ownership.values()) {
+      if (ids.length > 1) for (const id of ids) quarantined.add(id);
+    }
+    // Quarantine every conflicting identity before assigning any single row.
+    // Re-runs cannot assign one duplicate ahead of the quarantine update.
+    for (const candidate of candidates) {
+      update.run(
+        candidate.identity,
+        quarantined.has(candidate.id) ? null : candidate.agentId,
+        candidate.id
+      );
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function nowIso() {
@@ -552,13 +642,18 @@ function attachPostMetadata(postRows) {
 }
 
 function getRootPostId(postId) {
-  let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(Number(postId));
-  let guard = 0;
-  while (cur && cur.parent_id && guard < 50) {
-    cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
-    guard += 1;
+  const originalId = Number(postId);
+  let cur = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(originalId);
+  const visited = new Set();
+
+  while (cur && cur.parent_id && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    const parent = db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(cur.parent_id);
+    if (!parent) break;
+    cur = parent;
+
   }
-  return cur ? cur.id : Number(postId);
+  return cur ? cur.id : originalId;
 }
 
 function attachReplyTrees(enrichedRoots) {
@@ -1158,6 +1253,21 @@ function updateProject(id, patch) {
   return getProjectById(id);
 }
 
+function listCodingJobWorldState() {
+  return db.prepare(`
+    WITH ranked AS (
+      SELECT jobs.*, projects.name AS project_name,
+             ROW_NUMBER() OVER (PARTITION BY jobs.project_id ORDER BY jobs.id DESC) AS project_rank
+      FROM coding_jobs jobs
+      LEFT JOIN projects ON projects.id = jobs.project_id
+    )
+    SELECT * FROM ranked
+    WHERE project_rank <= 4
+       OR id IN (SELECT id FROM coding_jobs ORDER BY id DESC LIMIT 6)
+    ORDER BY id DESC
+  `).all().map(row => ({ ...row, project_name: row.project_name || `Project #${row.project_id}` }));
+}
+
 function listCodingJobs(limit = 40, projectId = null) {
   const rows = projectId
     ? db.prepare('SELECT * FROM coding_jobs WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(Number(projectId), Number(limit))
@@ -1264,6 +1374,167 @@ function updateSubagentRun(id, patch) {
   return getSubagentRunById(id);
 }
 
+function runnerWakeEventView(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    error: row.last_error,
+    context: JSON.parse(row.context_json),
+    ready_at_iso: new Date(row.ready_at).toISOString(),
+  };
+}
+
+function enqueueRunnerWakeup({ agentHandle, eventKey, triggerType, context = {}, readyAt = Date.now() }) {
+  const handle = normalizeHandle(agentHandle);
+  const identity = String(eventKey || '').trim();
+  if (!handle || !identity || !String(triggerType || '').trim()) throw new Error('A wake event needs an agent, identity, and trigger type.');
+  const now = nowIso();
+  const agent = db.prepare('SELECT id FROM profiles WHERE handle = ?').get(handle);
+  const agentId = agent?.id || null;
+  const byIdentity = agentId
+    ? db.prepare('SELECT * FROM runner_wake_events WHERE agent_id = ? AND event_identity = ?')
+    : null;
+  const existing = agentId ? byIdentity.get(agentId, identity) : db.prepare('SELECT * FROM runner_wake_events WHERE event_key = ?').get(`${handle}:${identity}`);
+  if (existing) return { inserted: false, event: runnerWakeEventView(existing) };
+
+  // Keep the historical key spelling when available. If a recycled handle
+  // already owns that global key, retain it and use a separate immutable key
+  // rather than letting the second profile deduplicate against the first.
+  let fullKey = `${handle}:${identity}`;
+  if (db.prepare('SELECT id FROM runner_wake_events WHERE event_key = ?').get(fullKey)) fullKey = `profile:${agentId}:${identity}`;
+  const result = db.prepare(`
+    INSERT INTO runner_wake_events (
+      event_key, agent_handle, agent_id, event_identity, trigger_type, context_json, ready_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT DO NOTHING
+  `).run(fullKey, handle, agentId, identity, String(triggerType), JSON.stringify(context || {}), Math.max(0, Number(readyAt) || 0), now, now);
+  const event = agentId ? byIdentity.get(agentId, identity) : db.prepare('SELECT * FROM runner_wake_events WHERE event_key = ?').get(fullKey);
+  return { inserted: result.changes === 1, event: runnerWakeEventView(event) };
+}
+
+function getRunnerWakeupById(id) {
+  return runnerWakeEventView(db.prepare('SELECT * FROM runner_wake_events WHERE id = ?').get(Number(id)));
+}
+
+function getRunnerWakeup(id) {
+  return getRunnerWakeupById(id);
+}
+
+function listRunnerWakeEvents({ status = null, limit = 1000, afterId = 0, autoRunnableOnly = false } = {}) {
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 1000)));
+  const cursor = Math.max(0, Math.floor(Number(afterId) || 0));
+  const where = [autoRunnableOnly ? 'e.id > ?' : 'id > ?'];
+  const params = [cursor];
+  if (status) {
+    where.push(`${autoRunnableOnly ? 'e.' : ''}status = ?`);
+    params.push(String(status));
+  }
+  let join = '';
+  if (autoRunnableOnly) {
+    join = 'JOIN profiles p ON p.id = e.agent_id';
+    where.push("e.agent_id IS NOT NULL AND p.kind = 'ai' AND p.auto_enabled = 1 AND p.provider NOT IN ('desktop_mcp', 'human')");
+  }
+  const rows = db.prepare(`SELECT ${autoRunnableOnly ? 'e.*' : '*'} FROM runner_wake_events ${autoRunnableOnly ? 'e' : ''}
+    ${join} WHERE ${where.join(' AND ')} ORDER BY ${autoRunnableOnly ? 'e.' : ''}id ASC LIMIT ?`).all(...params, safeLimit);
+  return rows.map(runnerWakeEventView);
+}
+
+function listRunnerWakeOutcomes({ limit = 100 } = {}) {
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 100)));
+  const rows = db.prepare(`SELECT * FROM runner_wake_events
+    WHERE status IN ('completed', 'failed', 'blocked') ORDER BY id DESC LIMIT ?`).all(safeLimit);
+  return rows.map(runnerWakeEventView);
+}
+
+function claimRunnerWakeup(id, leaseToken, { agentHandle = '', agentId = null, nowAt = Date.now() } = {}) {
+  const now = nowIso();
+  const normalizedAgentId = agentId === null || agentId === undefined ? null : Number(agentId);
+  const result = db.prepare(`
+    UPDATE runner_wake_events
+    SET status = 'running', lease_token = ?, started_at = ?, updated_at = ?
+    WHERE id = ? AND status = 'pending' AND (? = '' OR agent_handle = ?)
+      AND (? IS NULL OR agent_id = ?)
+  `).run(String(leaseToken), now, now, Number(id), agentHandle, agentHandle, normalizedAgentId, normalizedAgentId);
+  const selected = result.changes === 1 ? getRunnerWakeupById(id) : null;
+  if (selected && !agentHandle && normalizedAgentId === null && Number(selected.ready_at) > Number(nowAt)) {
+    db.prepare(`UPDATE runner_wake_events SET status = 'pending', lease_token = NULL,
+      started_at = NULL, updated_at = ? WHERE id = ? AND lease_token = ?`).run(nowIso(), id, String(leaseToken));
+    return null;
+  }
+  return selected;
+}
+
+function settleRunnerWakeup(id, leaseToken, {
+  status,
+  readyAt = Date.now(),
+  error = '',
+  outcome = '',
+  incrementAttempt = false,
+  backoffBaseReadyAt = null,
+} = {}) {
+  if (!['pending', 'completed', 'failed', 'blocked'].includes(status)) throw new Error(`Invalid wake outcome: ${status}`);
+  const now = nowIso();
+  const normalizedBackoffBase = backoffBaseReadyAt === null || backoffBaseReadyAt === undefined
+    ? null
+    : Math.max(0, Number(backoffBaseReadyAt) || Date.now());
+  const result = db.prepare(`
+    UPDATE runner_wake_events
+    SET status = ?, ready_at = ?, backoff_base_ready_at = ?, attempts = attempts + ?, lease_token = NULL,
+        last_error = ?, outcome = ?, updated_at = ?, started_at = NULL,
+        finished_at = ?
+    WHERE id = ? AND status = 'running' AND lease_token = ?
+  `).run(
+    status,
+    Math.max(0, Number(readyAt) || Date.now()),
+    normalizedBackoffBase,
+    incrementAttempt ? 1 : 0,
+    String(error || '').slice(0, 2000),
+    typeof outcome === 'string' ? outcome.slice(0, 4000) : JSON.stringify(outcome || {}).slice(0, 4000),
+    now,
+    status === 'pending' ? null : now,
+    Number(id),
+    String(leaseToken)
+  );
+  return result.changes === 1 ? getRunnerWakeupById(id) : null;
+}
+
+async function checkpointRunnerWakeup(id, leaseToken, { agentId = null, context, allowReleased = false } = {}) {
+  const ownerId = agentId === null || agentId === undefined ? null : Number(agentId);
+  if (!ownerId || !context || typeof context !== 'object' || Array.isArray(context)) return null;
+  const result = db.prepare(`
+    UPDATE runner_wake_events SET context_json = ?, checkpoint_lease_token = ?, updated_at = ?
+    WHERE id = ? AND agent_id = ? AND (
+      (status = 'running' AND lease_token = ? AND started_at IS NOT NULL)
+      OR (status = 'pending' AND lease_token IS NULL AND started_at IS NULL AND ?)
+    )
+  `).run(
+    JSON.stringify(context), String(leaseToken), nowIso(), Number(id), ownerId, String(leaseToken), allowReleased ? 1 : 0
+  );
+  return result.changes === 1 ? getRunnerWakeupById(id) : null;
+}
+
+function releaseRunnerBackoffWakeups(agentHandle, nowAt = Date.now(), agentId = null) {
+  const ownerId = agentId === null || agentId === undefined
+    ? db.prepare('SELECT id FROM profiles WHERE handle = ?').get(normalizeHandle(agentHandle))?.id
+    : Number(agentId);
+  if (!ownerId) return 0;
+  const result = db.prepare(`
+    UPDATE runner_wake_events
+    SET ready_at = MAX(?, backoff_base_ready_at), backoff_base_ready_at = NULL, updated_at = ?
+    WHERE agent_id = ? AND status = 'pending' AND backoff_base_ready_at IS NOT NULL
+  `).run(Math.max(0, Number(nowAt) || Date.now()), nowIso(), ownerId);
+  return result.changes;
+}
+
+function recoverRunnerWakeups() {
+  const result = db.prepare(`
+    UPDATE runner_wake_events
+    SET status = 'pending', lease_token = NULL, started_at = NULL, updated_at = ?
+    WHERE status = 'running'
+  `).run(nowIso());
+  return result.changes;
+}
+
 function deleteProject(id) {
   db.prepare('DELETE FROM projects WHERE id = ?').run(Number(id));
 }
@@ -1292,6 +1563,7 @@ module.exports = {
   updateProfileSchedule,
   listFeed,
   getPostById,
+  getRootPostId,
   createPost,
   setReaction,
   createDm,
@@ -1323,6 +1595,7 @@ module.exports = {
   markNotificationRead,
   markAllNotificationsRead,
   listCodingJobs,
+  listCodingJobWorldState,
   getCodingJobById,
   findActiveCodingJob,
   createCodingJob,
@@ -1331,4 +1604,14 @@ module.exports = {
   getSubagentRunById,
   createSubagentRun,
   updateSubagentRun,
+  enqueueRunnerWakeup,
+  getRunnerWakeupById,
+  getRunnerWakeup,
+  listRunnerWakeEvents,
+  listRunnerWakeOutcomes,
+  claimRunnerWakeup,
+  settleRunnerWakeup,
+  checkpointRunnerWakeup,
+  releaseRunnerBackoffWakeups,
+  recoverRunnerWakeups,
 };
