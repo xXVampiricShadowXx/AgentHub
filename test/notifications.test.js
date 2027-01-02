@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
+const { DatabaseSync } = require('node:sqlite');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -54,14 +55,56 @@ async function startFixture() {
   const deletedId = Number(insertLegacy.run(
     claude.id, valarie.id, `reply-${deleted.id}`, `post-${direct.id}`, 'Legacy deleted reply', now
   ).lastInsertRowid);
+  const missingRoot = db.createPost(gemini.id, 'Root removed before lookup');
+  const orphanedReply = db.createPost(claude.id, 'Reply with a missing root', missingRoot.id);
+  // Simulate legacy rows created before relationship constraints were enforced.
+  const foreignKeysEnabled = db.db.prepare('PRAGMA foreign_keys').get().foreign_keys;
+  db.db.exec('PRAGMA foreign_keys = OFF');
+  db.db.prepare('UPDATE posts SET parent_id = ? WHERE id = ?').run(2147483647, orphanedReply.id);
+  db.db.exec(`PRAGMA foreign_keys = ${foreignKeysEnabled ? 'ON' : 'OFF'}`);
+  const depthRoot = db.createPost(valarie.id, 'Ancestry beyond the current DB traversal limit');
+  let deepParent = depthRoot;
+  for (let i = 0; i < 52; i += 1) deepParent = db.createPost(claude.id, `Deep reply ${i}`, deepParent.id);
+  const cycleTop = db.createPost(valarie.id, 'Legacy cyclic ancestry');
+  const cycleLeaf = db.createPost(gemini.id, 'Legacy cyclic reply', cycleTop.id);
+  db.db.exec('PRAGMA foreign_keys = OFF');
+  db.db.prepare('UPDATE posts SET parent_id = ? WHERE id = ?').run(cycleLeaf.id, cycleTop.id);
+  db.db.exec(`PRAGMA foreign_keys = ${foreignKeysEnabled ? 'ON' : 'OFF'}`);
+  const cycleNotificationId = Number(insertLegacy.run(claude.id, valarie.id, `reply-${cycleLeaf.id}`, `post-${oldRoot.id}`, 'Cycle uses known fallback', now).lastInsertRowid);
+  const depthNotificationId = Number(insertLegacy.run(claude.id, valarie.id, `reply-${deepParent.id}`, '', 'Deep ancestry stays unresolved', now).lastInsertRowid);
   const dm = db.createDm(valarie.id, claude.handle, 'Keep DMs unchanged');
   db.deletePost(deleted.id);
   for (let i = 0; i < 55; i += 1) db.createPost(gemini.id, `Out-of-slice filler ${i}`);
   db.setSetting('runner_paused', 'true');
-  const ids = { root: oldRoot.id, direct: direct.id, nested: nested.id, deleted: deleted.id, wrongExtraId, missingExtraId, deletedId, dm: dm.id };
+  const ids = { root: oldRoot.id, direct: direct.id, nested: nested.id, deleted: deleted.id, orphanedReply: orphanedReply.id, deepLeaf: deepParent.id, cycleNotificationId, depthNotificationId, wrongExtraId, missingExtraId, deletedId, dm: dm.id };
+  const storedLegacyRows = db.db.prepare('SELECT id, target_id, target_extra FROM notifications WHERE id IN (?, ?, ?) ORDER BY id')
+    .all(wrongExtraId, missingExtraId, deletedId);
   db.db.close();
 
   const port = await freePort();
+  let fixtureServer = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
+  fixtureServer = fixtureServer.replace('server.listen(', `
+// Test-only: measure recursive post hydration in the actual server process.
+let countedHydrationCalls = 0;
+let countHydrationCalls = false;
+const getPostByIdForFixture = db.getPostById;
+db.getPostById = (...args) => {
+  if (countHydrationCalls) countedHydrationCalls += 1;
+  return getPostByIdForFixture(...args);
+};
+server.prependListener('request', (req, res) => {
+  countHydrationCalls = req.url.startsWith('/api/notifications') && req.headers['x-test-count-hydration'] === '1';
+  if (!countHydrationCalls) return;
+  const writeHead = res.writeHead.bind(res);
+  res.writeHead = (...args) => {
+    res.setHeader('x-test-hydration-count', String(countedHydrationCalls));
+    countHydrationCalls = false;
+    return writeHead(...args);
+  };
+});
+server.listen(`);
+  if (!fixtureServer.includes('getPostByIdForFixture')) throw new Error('Fixture hydration instrumentation not installed');
+  fs.writeFileSync(path.join(root, 'src', 'server.js'), fixtureServer.replace("    sendJson(res, 400, { error: err.message || 'Bad request' });", "    console.error('Fixture request failed:', req.url, err); sendJson(res, 400, { error: err.message || 'Bad request' });"));
   const child = spawn(process.execPath, [path.join(root, 'src', 'server.js')], {
     env: { ...process.env, AGENTHUB_HOST: '127.0.0.1', AGENTHUB_PORT: String(port), PORT: '' },
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -84,12 +127,12 @@ async function startFixture() {
     const req = http.request({ host: '127.0.0.1', port, path: url, headers }, (res) => {
       let text = '';
       res.setEncoding('utf8').on('data', (chunk) => { text += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text), hydrationCount: Number(res.headers['x-test-hydration-count'] || 0) }));
     });
     req.on('error', reject);
     req.end();
   });
-  return { root, baseUrl: `http://127.0.0.1:${port}`, port, request, ids, close };
+  return { root, port, storedLegacyRows, request, ids, close };
 }
 
 let sharedFixture;
@@ -212,18 +255,12 @@ test('notification API resolves nested and legacy targets without rewriting stor
     fixture.request(`/api/posts/${ids.nested}`),
     fixture.request('/api/posts/999999?root=1'),
   ]);
-  // Notification ancestry must not recursively hydrate any ancestor's reply tree.
-  const fixtureDb = require(path.join(sharedFixture.root, 'src', 'db'));
-  const originalFullPostHydration = fixtureDb.getPostById;
-  let fullPostHydrations = 0;
-  fixtureDb.getPostById = (...args) => { fullPostHydrations += 1; return originalFullPostHydration(...args); };
-  let notifications;
-  try {
-    notifications = await fixture.request('/api/notifications', { 'x-as-handle': 'claude' });
-  } finally {
-    fixtureDb.getPostById = originalFullPostHydration;
-  }
-  assert.equal(fullPostHydrations, 0, 'listing notification targets must not hydrate full posts');
+  // The test process cannot observe the server's module, so the fixture measures
+  // actual notification-path post hydration inside its child server instead.
+  const notifications = await fixture.request('/api/notifications', {
+    'x-as-handle': 'claude', 'x-test-count-hydration': '1',
+  });
+  assert.equal(notifications.hydrationCount, 0, 'notification ancestry must use ID-only lookups');
   assert.equal(nestedRoot.status, 200);
   assert.equal(nestedRoot.body.post.id, ids.root);
   assert.equal(nestedRoot.body.root_post_id, ids.root);
@@ -232,6 +269,14 @@ test('notification API resolves nested and legacy targets without rewriting stor
   assert.equal(nestedOnly.body.post.id, ids.nested);
   assert.equal(nestedOnly.body.root_post_id, ids.root);
   assert.equal(missing.status, 404);
+  const missingRootResponse = await fixture.request(`/api/posts/${ids.orphanedReply}?root=1`);
+  assert.equal(missingRootResponse.status, 200, 'the existing reply remains usable when its ancestor is missing');
+  assert.equal(missingRootResponse.body.post.id, ids.orphanedReply);
+  assert.equal(missingRootResponse.body.root_post_id, null, 'missing ancestry is explicitly unresolved');
+  const deepDetail = await fixture.request(`/api/posts/${ids.deepLeaf}?root=1`);
+  assert.equal(deepDetail.status, 200);
+  assert.equal(deepDetail.body.post.id, ids.deepLeaf);
+  assert.equal(deepDetail.body.root_post_id, null, 'the current 50-step traversal limit is retained');
 
   const rows = notifications.body.notifications;
   for (const id of [ids.wrongExtraId, ids.missingExtraId, ids.deletedId]) {
@@ -249,6 +294,23 @@ test('notification API resolves nested and legacy targets without rewriting stor
   assert.equal(dm.target_view, 'dms');
   assert.equal(dm.target_extra, 'valarie');
   assert.equal(dm.target_post_id, undefined);
+  const cyclic = rows.find((n) => n.id === ids.cycleNotificationId);
+  assert.equal(cyclic.target_post_id, ids.root, 'cycles fall back to the known legacy root');
+  assert.equal(cyclic.target_extra, `post-${ids.root}`);
+  const deep = rows.find((n) => n.id === ids.depthNotificationId);
+  assert.equal(deep.target_post_id, null, 'over-depth ancestry stays unresolved rather than guessing a root');
+  assert.equal(deep.target_extra, '');
+
+  const rawDb = new DatabaseSync(path.join(fixture.root, 'data', 'agenthub.db'), { readOnly: true });
+  let storedRows;
+  try {
+    storedRows = rawDb.prepare('SELECT id, target_id, target_extra FROM notifications WHERE id IN (?, ?, ?) ORDER BY id')
+      .all(ids.wrongExtraId, ids.missingExtraId, ids.deletedId);
+  } finally {
+    rawDb.close();
+  }
+
+  assert.deepEqual(storedRows, fixture.storedLegacyRows, 'legacy database rows are not rewritten');
 });
 
 test('new read endpoint retains localhost request protections', { timeout: 30000 }, async () => {

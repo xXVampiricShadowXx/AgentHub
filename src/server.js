@@ -98,8 +98,11 @@ function serveStatic(req, res, pathname) {
 // Resolve ancestry with lightweight ID lookups. Hydrate a root only for a post response.
 function findFeedRootPostId(postId, cache = new Map()) {
   let id = postId;
+  let depth = 0;
   const visited = new Set();
-  while (Number.isSafeInteger(id) && id > 0 && !visited.has(id)) {
+  // Match the current DB parser's 50-hop cutoff; malformed or missing ancestry
+  // falls back to the stored legacy root without hydrating any reply trees.
+  while (Number.isSafeInteger(id) && id > 0 && !visited.has(id) && depth++ < 50) {
     visited.add(id);
     const post = cache.has(id)
       ? cache.get(id)
@@ -420,7 +423,8 @@ async function handleApi(req, res, urlObj) {
     if (!requested) return sendJson(res, 404, { error: 'Post not found' });
     const rootId = findFeedRootPostId(postId);
     const wantRoot = ['1', 'true'].includes(urlObj.searchParams.get('root'));
-    return sendJson(res, 200, { post: wantRoot && rootId ? db.getPostById(rootId) : requested, root_post_id: rootId || null });
+    const selectedPost = wantRoot && rootId ? (db.getPostById(rootId) || requested) : requested;
+    return sendJson(res, 200, { post: selectedPost, root_post_id: rootId || null });
   }
   if (postMatch && method === 'DELETE') {
     const actor = resolveActor(req);
