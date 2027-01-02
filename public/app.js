@@ -16,6 +16,7 @@ const state = {
   subagents: [],
   groupReplyTo: null,
   currentSetup: null,
+  pinnedFeedPostId: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -53,7 +54,11 @@ async function api(method, url, body = null) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
 
@@ -701,6 +706,140 @@ function renderNotifications() {
     .join('');
 }
 
+let feedRefreshSeq = 0;
+let activeJumpSeq = 0;
+
+function mergePostIntoList(posts, post) {
+  if (!post || post.parent_id != null) return posts;
+  const idx = posts.findIndex((p) => p.id === post.id);
+  if (idx !== -1) posts[idx] = post;
+  else posts.push(post);
+  posts.sort((a, b) => b.id - a.id);
+  return posts;
+}
+
+async function refreshFeed() {
+  const seq = ++feedRefreshSeq;
+  const res = await api('GET', '/api/posts');
+  if (seq !== feedRefreshSeq) return null;
+
+  const posts = res.posts || [];
+  const pinnedId = state.pinnedFeedPostId;
+  if (pinnedId && !posts.some((p) => p.id === pinnedId)) {
+    const cachedPinnedPost = state.posts.find((p) => p.id === pinnedId) || null;
+    try {
+      const pinnedRes = await api('GET', `/api/posts/${pinnedId}?root=1`);
+      if (seq !== feedRefreshSeq) return null;
+      mergePostIntoList(posts, pinnedRes.post);
+    } catch (err) {
+      // An older failure must not clear a newer pin or overwrite its feed.
+      if (seq !== feedRefreshSeq) return null;
+      if (err.status === 404) {
+        if (state.pinnedFeedPostId === pinnedId) state.pinnedFeedPostId = null;
+      } else if (cachedPinnedPost) {
+        // A transient failure does not prove deletion. Keep the cached target visible.
+        mergePostIntoList(posts, cachedPinnedPost);
+      }
+    }
+  }
+
+  state.posts = posts;
+  renderFeed();
+  return state.posts;
+}
+
+function parseFeedTargetId(domId) {
+  const match = String(domId || '').trim().match(/^(?:post|reply)-(\d+)$/);
+  const id = match ? Number(match[1]) : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function positiveId(value) {
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function resolveFeedJumpTargets(n) {
+  const replyId = positiveId(n?.target_reply_id);
+  const rootPostId = positiveId(n?.target_post_id);
+  const primaryTargetId = parseFeedTargetId(n?.target_id);
+  const primaryId = primaryTargetId
+    ? n.target_id
+    : replyId
+      ? `reply-${replyId}`
+      : rootPostId
+        ? `post-${rootPostId}`
+        : '';
+  const rawFallbackId = n?.target_extra || (rootPostId ? `post-${rootPostId}` : '');
+  const fallbackId = rawFallbackId && rawFallbackId !== primaryId ? rawFallbackId : '';
+  const fetchCandidates = [];
+  for (const id of [rootPostId, replyId, primaryTargetId, parseFeedTargetId(fallbackId)]) {
+    if (id && !fetchCandidates.includes(id)) fetchCandidates.push(id);
+  }
+  return { primaryId, fallbackId, fetchCandidates };
+}
+
+function waitForRender() {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function expandAncestorThreads(el) {
+  let cur = el?.parentElement;
+  while (cur) {
+    if (cur.tagName === 'DETAILS') cur.open = true;
+    cur = cur.parentElement;
+  }
+}
+
+function highlightJumpTarget(el) {
+  if (!el) return;
+  if (el._jumpHighlightTimer) clearTimeout(el._jumpHighlightTimer);
+  el.classList.remove('jump-highlight');
+  void el.offsetWidth;
+  el.classList.add('jump-highlight');
+  el._jumpHighlightTimer = setTimeout(() => {
+    el.classList.remove('jump-highlight');
+    el._jumpHighlightTimer = null;
+  }, 2200);
+}
+
+async function ensureFeedNotificationTarget(n, jumpSeq) {
+  const { primaryId, fallbackId, fetchCandidates } = resolveFeedJumpTargets(n);
+  let resolvedFallbackId = fallbackId;
+  const findPrimary = () => (primaryId ? document.getElementById(primaryId) : null);
+  const findFallback = () => (resolvedFallbackId ? document.getElementById(resolvedFallbackId) : null);
+
+  if (!findPrimary() && !findFallback()) {
+    try {
+      await refreshFeed();
+    } catch {}
+    if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+  }
+
+  if (!findPrimary() && !findFallback()) {
+    for (const candidateId of fetchCandidates) {
+      try {
+        const res = await api('GET', `/api/posts/${candidateId}?root=1`);
+        if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+        if (res?.post?.parent_id == null) {
+          state.pinnedFeedPostId = res.post.id;
+          resolvedFallbackId = `post-${res.post.id}`;
+          mergePostIntoList(state.posts, res.post);
+          renderFeed();
+          break;
+        }
+      } catch {}
+    }
+  }
+
+  await waitForRender();
+  if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
+  return findPrimary() || findFallback();
+}
+
 async function jumpToNotification(n) {
   if (!n) return;
   if (!n.read_at) {
@@ -709,8 +848,22 @@ async function jumpToNotification(n) {
     state.unreadNotifications = Math.max(0, state.unreadNotifications - 1);
     renderNotifications();
   }
-  switchView(n.target_view || 'feed');
-  if (n.target_view === 'dms' && n.target_extra) {
+  const targetView = n.target_view || 'feed';
+  switchView(targetView);
+  if (targetView === 'feed') {
+    const jumpSeq = ++activeJumpSeq;
+    const el = await ensureFeedNotificationTarget(n, jumpSeq);
+    if (jumpSeq !== activeJumpSeq || state.activeView !== targetView) return;
+    if (el) {
+      expandAncestorThreads(el);
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      highlightJumpTarget(el);
+    } else {
+      showToast('Could not find that post or reply in the feed.');
+    }
+    return;
+  }
+  if (targetView === 'dms' && n.target_extra) {
     state.activeDmTarget = n.target_extra;
     renderDmContacts();
     await loadDmThread();
@@ -897,15 +1050,11 @@ function connectSSE() {
     $('live-pill').textContent = '○ Reconnecting...';
     $('live-pill').className = 'pill pill-paused';
   };
-  es.addEventListener('post_created', async () => {
-    const res = await api('GET', '/api/posts');
-    state.posts = res.posts || [];
-    renderFeed();
+  es.addEventListener('post_created', () => {
+    refreshFeed().catch(() => {});
   });
-  es.addEventListener('post_updated', async () => {
-    const res = await api('GET', '/api/posts');
-    state.posts = res.posts || [];
-    renderFeed();
+  es.addEventListener('post_updated', () => {
+    refreshFeed().catch(() => {});
   });
   es.addEventListener('group_message', (e) => {
     const msg = JSON.parse(e.data);

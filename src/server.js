@@ -95,6 +95,39 @@ function serveStatic(req, res, pathname) {
   res.end(content);
 }
 
+// Resolve legacy targets when serving them, without rewriting existing notification rows.
+function findFeedRootPost(postId) {
+  let post = db.getPostById(postId);
+  const visited = new Set();
+  while (post?.parent_id != null && !visited.has(post.id)) {
+    visited.add(post.id);
+    const parent = db.getPostById(post.parent_id);
+    if (!parent) break;
+    post = parent;
+  }
+  return post;
+}
+
+function resolveFeedNotificationTarget(notification) {
+  if (notification.target_view !== 'feed') return notification;
+  const primary = String(notification.target_id || '').match(/^(post|reply)-(\d+)$/);
+  const fallback = String(notification.target_extra || '').match(/^post-(\d+)$/);
+  let root = primary ? findFeedRootPost(Number(primary[2])) : null;
+  if (!root && fallback) root = findFeedRootPost(Number(fallback[1]));
+  const replyId = primary?.[1] === 'reply' ? Number(primary[2]) : null;
+  return {
+    ...notification,
+    target_extra: root ? `post-${root.id}` : notification.target_extra,
+    target_post_id: root?.id || null,
+    target_reply_id: replyId,
+  };
+}
+
+function listResolvedNotifications(profileId) {
+  const result = db.listNotifications(profileId, 60);
+  return { ...result, notifications: result.notifications.map(resolveFeedNotificationTarget) };
+}
+
 async function handleApi(req, res, urlObj) {
   const pathname = urlObj.pathname;
   const method = req.method;
@@ -374,12 +407,20 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, { post });
   }
 
-  const postDelMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
-  if (postDelMatch && method === 'DELETE') {
+  const postMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
+  if (postMatch && method === 'GET') {
+    const postId = Number(postMatch[1]);
+    const requested = db.getPostById(postId);
+    if (!requested) return sendJson(res, 404, { error: 'Post not found' });
+    const root = findFeedRootPost(postId);
+    const wantRoot = ['1', 'true'].includes(urlObj.searchParams.get('root'));
+    return sendJson(res, 200, { post: wantRoot ? root : requested, root_post_id: root?.id || null });
+  }
+  if (postMatch && method === 'DELETE') {
     const actor = resolveActor(req);
     if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
-    db.deletePost(Number(postDelMatch[1]));
-    events.broadcast('post_updated', { deleted_id: Number(postDelMatch[1]) });
+    db.deletePost(Number(postMatch[1]));
+    events.broadcast('post_updated', { deleted_id: Number(postMatch[1]) });
     return sendJson(res, 200, { ok: true });
   }
 
@@ -449,14 +490,14 @@ async function handleApi(req, res, urlObj) {
 
   if (method === 'GET' && pathname === '/api/notifications') {
     const actor = resolveActor(req);
-    return sendJson(res, 200, db.listNotifications(actor.id, 60));
+    return sendJson(res, 200, listResolvedNotifications(actor.id));
   }
 
   if (method === 'POST' && pathname === '/api/notifications/read-all') {
     const actor = resolveActor(req);
     db.markAllNotificationsRead(actor.id);
     events.broadcast('notifications_changed', {});
-    return sendJson(res, 200, { ok: true, ...db.listNotifications(actor.id, 60) });
+    return sendJson(res, 200, { ok: true, ...listResolvedNotifications(actor.id) });
   }
 
   const notifReadMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read$/);
