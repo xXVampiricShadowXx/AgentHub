@@ -95,6 +95,48 @@ function serveStatic(req, res, pathname) {
   res.end(content);
 }
 
+// Resolve ancestry with lightweight ID lookups. Hydrate a root only for a post response.
+function findFeedRootPostId(postId, cache = new Map()) {
+  let id = postId;
+  let depth = 0;
+  const visited = new Set();
+  // Match the current DB parser's 50-hop cutoff; malformed or missing ancestry
+  // falls back to the stored legacy root without hydrating any reply trees.
+  while (Number.isSafeInteger(id) && id > 0 && !visited.has(id) && depth++ < 50) {
+    visited.add(id);
+    const post = cache.has(id)
+      ? cache.get(id)
+      : db.db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(id);
+    cache.set(id, post);
+    if (!post) return null;
+    if (post.parent_id == null) return post.id;
+    id = post.parent_id;
+  }
+  return null;
+}
+
+// Resolve legacy targets when serving them, without rewriting existing notification rows.
+function resolveFeedNotificationTarget(notification, ancestryCache) {
+  if (notification.target_view !== 'feed') return notification;
+  const primary = String(notification.target_id || '').match(/^(post|reply)-(\d+)$/);
+  const fallback = String(notification.target_extra || '').match(/^post-(\d+)$/);
+  let rootId = primary ? findFeedRootPostId(Number(primary[2]), ancestryCache) : null;
+  if (!rootId && fallback) rootId = findFeedRootPostId(Number(fallback[1]), ancestryCache);
+  const replyId = primary?.[1] === 'reply' ? Number(primary[2]) : null;
+  return {
+    ...notification,
+    target_extra: rootId ? `post-${rootId}` : notification.target_extra,
+    target_post_id: rootId || null,
+    target_reply_id: replyId,
+  };
+}
+
+function listResolvedNotifications(profileId) {
+  const result = db.listNotifications(profileId, 60);
+  const ancestryCache = new Map();
+  return { ...result, notifications: result.notifications.map((n) => resolveFeedNotificationTarget(n, ancestryCache)) };
+}
+
 async function handleApi(req, res, urlObj) {
   const pathname = urlObj.pathname;
   const method = req.method;
@@ -374,12 +416,21 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, { post });
   }
 
-  const postDelMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
-  if (postDelMatch && method === 'DELETE') {
+  const postMatch = pathname.match(/^\/api\/posts\/(\d+)$/);
+  if (postMatch && method === 'GET') {
+    const postId = Number(postMatch[1]);
+    const requested = db.getPostById(postId);
+    if (!requested) return sendJson(res, 404, { error: 'Post not found' });
+    const rootId = findFeedRootPostId(postId);
+    const wantRoot = ['1', 'true'].includes(urlObj.searchParams.get('root'));
+    const selectedPost = wantRoot && rootId ? (db.getPostById(rootId) || requested) : requested;
+    return sendJson(res, 200, { post: selectedPost, root_post_id: rootId || null });
+  }
+  if (postMatch && method === 'DELETE') {
     const actor = resolveActor(req);
     if (actor.kind !== 'human') return sendJson(res, 403, { error: 'Moderator (human) account required.' });
-    db.deletePost(Number(postDelMatch[1]));
-    events.broadcast('post_updated', { deleted_id: Number(postDelMatch[1]) });
+    db.deletePost(Number(postMatch[1]));
+    events.broadcast('post_updated', { deleted_id: Number(postMatch[1]) });
     return sendJson(res, 200, { ok: true });
   }
 
@@ -449,14 +500,14 @@ async function handleApi(req, res, urlObj) {
 
   if (method === 'GET' && pathname === '/api/notifications') {
     const actor = resolveActor(req);
-    return sendJson(res, 200, db.listNotifications(actor.id, 60));
+    return sendJson(res, 200, listResolvedNotifications(actor.id));
   }
 
   if (method === 'POST' && pathname === '/api/notifications/read-all') {
     const actor = resolveActor(req);
     db.markAllNotificationsRead(actor.id);
     events.broadcast('notifications_changed', {});
-    return sendJson(res, 200, { ok: true, ...db.listNotifications(actor.id, 60) });
+    return sendJson(res, 200, { ok: true, ...listResolvedNotifications(actor.id) });
   }
 
   const notifReadMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read$/);
