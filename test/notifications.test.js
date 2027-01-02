@@ -222,6 +222,30 @@ function loadFrontend(fetchImpl) {
     EventSource: class { addEventListener() {} },
     fetch: fetchImpl,
   });
+
+  const groupChatSyncPath = path.join(__dirname, '..', 'public', 'group-chat-sync.js');
+  const groupChatSyncMode = fs.existsSync(groupChatSyncPath) ? 'repository' : 'standalone-fallback';
+  if (groupChatSyncMode === 'repository') {
+    // Exercise the actual sibling helper when testing an integrated tree.
+    vm.runInContext(fs.readFileSync(groupChatSyncPath, 'utf8'), context, { filename: 'group-chat-sync.js' });
+    for (const name of ['createGroupChatSyncController', 'reconcileGroupMessages', 'captureScrollState', 'restoreScrollState']) {
+      assert.equal(typeof context.AgentHubGroupChatSync?.[name], 'function', `real group-chat-sync.js must export ${name}`);
+    }
+  } else {
+    // #31's base has no group-sync script. Notification tests do not exercise
+    // group messaging; its real tests own the integrated behavior elsewhere.
+    context.AgentHubGroupChatSync = {
+      createGroupChatSyncController: () => ({
+        handleConnected: async () => ({ ok: true, skipped: true }),
+        handleDisconnect() {},
+        syncMessages: async () => ({ ok: true, messages: [] }),
+        receiveLiveMessage: () => ({ added: false, messages: [] }),
+        syncAfterDelete: async () => ({ ok: true, messages: [] }),
+      }),
+    };
+  }
+  assert.equal(typeof context.AgentHubGroupChatSync?.createGroupChatSyncController, 'function');
+
   const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8')
     // Tests invoke the real functions after arranging their fixtures, without global startup requests.
     .replace(/\r?\nbootstrap\(\)\.then\(connectSSE\);/, '\n// Startup is invoked explicitly by each fixture.');
@@ -229,6 +253,7 @@ function loadFrontend(fetchImpl) {
   vm.runInContext(`${source}\n;globalThis.testApi = { state, renderFeed, refreshFeed, jumpToNotification, api };`, context);
   return {
     app: context.testApi,
+    groupChatSyncMode,
     document,
     get,
     cleanup() { for (const timer of timers) clearTimeout(timer); timers.clear(); },
