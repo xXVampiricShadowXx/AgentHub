@@ -543,6 +543,32 @@ async function executeActionList(agent, turn, actionList, results, nextActionInd
   return { stopped: false, nextActionIndex };
 }
 
+function validateRunnerTurnCheckpoint(checkpoint) {
+  if (!Array.isArray(checkpoint?.actions) || !Array.isArray(checkpoint?.results)
+    || !Number.isInteger(checkpoint.nextActionIndex)
+    || checkpoint.nextActionIndex < 0 || checkpoint.nextActionIndex > checkpoint.actions.length
+    || checkpoint.results.length !== checkpoint.nextActionIndex) {
+    throw new Error('Cannot safely resume a malformed runner action checkpoint');
+  }
+  return checkpoint;
+}
+
+function readAdmittedRunnerTurnCheckpoint(wakeup, agent, triggerType) {
+  if (!wakeup || !wakeup.id || typeof wakeup.lease_token !== 'string' || !wakeup.lease_token) return null;
+  // Supplied context is never enough to continue an already-admitted turn. The receipt
+  // must be this immutable owner's real running lease, not a queued or manual spoof.
+  const durableWake = db.getRunnerWakeupById(wakeup.id);
+  if (!durableWake || durableWake.status !== 'running' || !durableWake.started_at
+    || durableWake.lease_token !== wakeup.lease_token
+    || durableWake.agent_id !== agent.id || Number(wakeup.agent_id) !== agent.id
+    || !durableWake.checkpoint_lease_token
+    || durableWake.trigger_type !== triggerType || wakeup.trigger_type !== triggerType) return null;
+  const checkpoint = durableWake.context?.runner_turn;
+  if (checkpoint == null) return null;
+  try { return { turn: validateRunnerTurnCheckpoint(checkpoint), error: null }; }
+  catch (error) { return { turn: null, error }; }
+}
+
 async function runAgentTurn(handle, triggerType, context, options = {}) {
   const { force = false, sharedWorld = null } = options;
   const settings = db.getAllSettings();
@@ -556,6 +582,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   }
 
   const now = Date.now();
+  const admittedCheckpoint = readAdmittedRunnerTurnCheckpoint(options.wakeup, agent, triggerType);
   if (!force) {
     if (agent.backoff_until && new Date(agent.backoff_until).getTime() > now) {
       return { skipped: true, reason: `Retry scheduled after ${agent.backoff_until}` };
@@ -568,21 +595,22 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       return { skipped: true, reason: 'Agent cooldown active' };
     }
 
-    if (triggerType === 'group_mention' || triggerType === 'heartbeat' || triggerType === 'self_checkin' || triggerType === 'world_event') {
+    if (!(admittedCheckpoint?.turn || admittedCheckpoint?.error)
+      && (triggerType === 'group_mention' || triggerType === 'heartbeat' || triggerType === 'self_checkin' || triggerType === 'world_event')) {
       const turns = db.getConsecutiveGroupAiTurns();
       if (turns >= settings.max_group_consecutive_ai_turns) {
         db.addRunnerLog(agent.id, triggerType, String(context.target_id || ''), 'blocked', 'turn_limit', `AI turn limit (${settings.max_group_consecutive_ai_turns}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'AI turn limit reached' };
       }
-    } else if (triggerType === 'dm' && context.sender_id) {
+    } else if (!admittedCheckpoint?.turn && !admittedCheckpoint?.error && triggerType === 'dm' && context.sender_id) {
       const turns = db.getConsecutiveDmAiTurns(agent.id, context.sender_id);
       if (turns >= settings.max_turns_per_thread) {
         db.addRunnerLog(agent.id, triggerType, String(context.dm_id || ''), 'blocked', 'turn_limit', `DM turn limit (${settings.max_turns_per_thread}) reached`);
         events.broadcast('runner_status', getRunnerStatus());
         return { skipped: true, reason: 'DM turn limit reached' };
       }
-    } else if (triggerType === 'post_mention' && context.root_post_id) {
+    } else if (!admittedCheckpoint?.turn && !admittedCheckpoint?.error && triggerType === 'post_mention' && context.root_post_id) {
       const turns = db.getConsecutivePostAiTurns(context.root_post_id);
       if (turns >= settings.max_turns_per_thread) {
         db.addRunnerLog(agent.id, triggerType, String(context.root_post_id), 'blocked', 'turn_limit', `Post thread turn limit (${settings.max_turns_per_thread}) reached`);
@@ -597,13 +625,8 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   isBusy = true;
   events.broadcast('runner_status', getRunnerStatus());
   try {
-    const persistedTurn = options.wakeup?.context?.runner_turn;
-    if (persistedTurn && (!Array.isArray(persistedTurn.actions) || !Array.isArray(persistedTurn.results)
-      || !Number.isInteger(persistedTurn.nextActionIndex)
-      || persistedTurn.nextActionIndex < 0 || persistedTurn.nextActionIndex > persistedTurn.actions.length
-      || persistedTurn.results.length !== persistedTurn.nextActionIndex)) {
-      throw new Error('Cannot safely resume a malformed runner action checkpoint');
-    }
+    if (admittedCheckpoint?.error) throw admittedCheckpoint.error;
+    const persistedTurn = admittedCheckpoint?.turn;
     let actionList;
     let next_check_in_minutes;
     if (persistedTurn) {

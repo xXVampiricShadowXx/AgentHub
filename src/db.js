@@ -160,6 +160,7 @@ function initSchema() {
       backoff_base_ready_at INTEGER,
       attempts INTEGER NOT NULL DEFAULT 0,
       lease_token TEXT,
+      checkpoint_lease_token TEXT,
       last_error TEXT NOT NULL DEFAULT '',
       outcome TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -184,6 +185,7 @@ function initSchema() {
   try { db.exec("ALTER TABLE profiles ADD COLUMN backoff_until TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN last_world_hash TEXT NOT NULL DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN backoff_base_ready_at INTEGER"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN checkpoint_lease_token TEXT"); } catch {}
   try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN agent_id INTEGER"); } catch {}
   try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN event_identity TEXT NOT NULL DEFAULT ''"); } catch {}
   migrateRunnerWakeIdentities();
@@ -1500,13 +1502,13 @@ async function checkpointRunnerWakeup(id, leaseToken, { agentId = null, context,
   const ownerId = agentId === null || agentId === undefined ? null : Number(agentId);
   if (!ownerId || !context || typeof context !== 'object' || Array.isArray(context)) return null;
   const result = db.prepare(`
-    UPDATE runner_wake_events SET context_json = ?, updated_at = ?
+    UPDATE runner_wake_events SET context_json = ?, checkpoint_lease_token = ?, updated_at = ?
     WHERE id = ? AND agent_id = ? AND (
       (status = 'running' AND lease_token = ? AND started_at IS NOT NULL)
       OR (status = 'pending' AND lease_token IS NULL AND started_at IS NULL AND ?)
     )
   `).run(
-    JSON.stringify(context), nowIso(), Number(id), ownerId, String(leaseToken), allowReleased ? 1 : 0
+    JSON.stringify(context), String(leaseToken), nowIso(), Number(id), ownerId, String(leaseToken), allowReleased ? 1 : 0
   );
   return result.changes === 1 ? getRunnerWakeupById(id) : null;
 }

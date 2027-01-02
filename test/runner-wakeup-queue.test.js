@@ -17,6 +17,16 @@ function jsonActions(actions = []) {
   return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ actions }) } }] }) };
 }
 
+async function withDeadline(promise, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} exceeded its bounded test window`)), 5_000); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 function fixture(t, agentHandles = ['queue-agent']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-wake-queue-'));
   const dbPath = path.join(dir, 'runner.sqlite');
@@ -1101,6 +1111,198 @@ test('stop during issue creation suppresses only the post-await local project mu
   assert.equal(stopped.lease_token, null);
   assert.equal(stopped.context.runner_turn.results[0].detail.includes('example.invalid/issues/402'), true);
   assert.equal(current.db.getProjectById(project.id).notes, 'Existing coordination note.');
+});
+
+test('an admitted checkpoint resumes past its own conversation-limit actions after restart', { timeout: 30_000 }, async t => {
+  let current = fixture(t, ['admitted-cap', 'admitted-recipient']);
+  const agent = current.db.getProfileByHandle('admitted-cap');
+  const recipient = current.db.getProfileByHandle('admitted-recipient');
+  current.db.setSetting('max_group_consecutive_ai_turns', '1');
+  // A real pre-existing AI group turn caps fresh work; an ordinary human message then starts a new conversation window.
+  current.db.createGroupMessage(recipient.id, 'Existing group turn at the cap');
+  assert.ok(current.db.getConsecutiveGroupAiTurns() >= 1);
+  const fresh = current.runner.enqueueWakeup('admitted-cap', 'group_mention', {
+    target_id: 'admitted-fresh-root', root_post_id: 'admitted-fresh-root', sender_id: 17,
+    runner_turn: { actions: [], results: [], nextActionIndex: 0 },
+  }, { delayMs: 0 });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  assert.equal((await current.runner.drainPendingWakeups()).reason, 'AI turn limit reached');
+  assert.equal(current.db.getRunnerWakeupById(fresh.event.id).status, 'blocked');
+  const human = current.db.createProfile({ handle: 'admitted-human', display_name: 'Human', kind: 'human', provider: 'human' });
+  current.db.createGroupMessage(human.id, 'An ordinary new human turn resets the group conversation window');
+
+  const project = current.db.createProject({ name: 'Admitted checkpoint', github_url: 'acme/admitted-cap', allow_agent_coding: 1 });
+  const context = { target_id: 'admitted-original-root', root_post_id: 'admitted-original-root', sender_id: 17 };
+  const receipt = current.runner.enqueueWakeup('admitted-cap', 'group_mention', context, { delayMs: 0 });
+  assert.equal(receipt.inserted, true);
+  assert.equal(current.db.getConsecutiveGroupAiTurns(), 0, 'The actual cap starts at zero');
+  let providerCalls = 0;
+  let issueCalls = 0;
+  const issueEntered = deferred();
+  const releaseIssue = deferred();
+  global.fetch = async () => {
+    providerCalls++;
+    return jsonActions([
+      { action: 'group_chat', content: 'Already admitted group response' },
+      { action: 'create_github_issue', project_id: project.id, title: 'Already admitted issue', body: 'stub' },
+      { action: 'send_dm', to: recipient.handle, content: 'Remaining DM from admitted checkpoint' },
+    ]);
+  };
+  const github = require('../src/github');
+  t.mock.method(github, 'getRepoActivity', async () => ({ available: true, digest: 'admitted', issues: [], prs: [] }));
+  t.mock.method(github, 'createGitHubIssue', async () => {
+    issueCalls++;
+    issueEntered.resolve();
+    await releaseIssue.promise;
+    return { ok: true, repo: 'acme/admitted-cap', url: 'https://example.invalid/issues/501' };
+  });
+  const inFlight = current.runner.drainPendingWakeups();
+  await Promise.race([issueEntered.promise, inFlight]);
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM group_messages WHERE content = ?').get('Already admitted group response').count, 1);
+  assert.equal(current.db.getConsecutiveGroupAiTurns(), 1, 'Its own completed group action reaches the actual cap');
+  current.runner.stop();
+  releaseIssue.resolve();
+  assert.deepEqual(await withDeadline(inFlight, 'stopped admitted turn'), { skipped: true, reason: 'Runner stopped during turn' });
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(stopped.status, 'pending');
+  assert.equal(stopped.lease_token, null);
+  assert.ok(stopped.checkpoint_lease_token, 'The genuine checkpoint has durable, database-owned provenance');
+  assert.equal(stopped.context.runner_turn.nextActionIndex, 2);
+  assert.equal(stopped.context.runner_turn.results.length, 2);
+  assert.match(stopped.context.runner_turn.results[1].detail, /example\.invalid\/issues\/501/);
+  const remainingDmCount = () => current.db.db.prepare('SELECT COUNT(*) AS count FROM dms WHERE content = ?').get('Remaining DM from admitted checkpoint').count;
+  assert.equal(remainingDmCount(), 0);
+
+  current = current.reopen();
+  const recoveredGithub = require('../src/github');
+  t.mock.method(recoveredGithub, 'getRepoActivity', async () => ({ available: true, digest: 'admitted', issues: [], prs: [] }));
+  t.mock.method(recoveredGithub, 'createGitHubIssue', async () => {
+    issueCalls++;
+    return { ok: true, repo: 'acme/admitted-cap', url: 'https://example.invalid/issues/501' };
+  });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const recovered = await withDeadline(current.runner.drainPendingWakeups(), 'admitted checkpoint recovery');
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  assert.equal(providerCalls, 1, 'Resume the persisted turn, not a new provider call');
+  assert.equal(issueCalls, 1, 'Do not repeat the completed in-flight issue');
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM group_messages WHERE content = ?').get('Already admitted group response').count, 1);
+  const remainingDm = current.db.db.prepare('SELECT * FROM dms WHERE content = ?').get('Remaining DM from admitted checkpoint');
+  assert.ok(remainingDm, 'Execute the exact remaining action after recovery');
+  assert.equal(remainingDm.sender_id, agent.id);
+  assert.equal(remainingDm.recipient_id, recipient.id);
+  const terminal = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(terminal.status, 'completed');
+  assert.equal(terminal.attempts, 0);
+  assert.equal(terminal.lease_token, null);
+  assert.equal(terminal.last_error, '');
+  assert.deepEqual(terminal.context.runner_turn.actions.map(a => a.action), ['group_chat', 'create_github_issue', 'send_dm']);
+  assert.equal(terminal.context.runner_turn.nextActionIndex, 3);
+  assert.equal(terminal.context.runner_turn.results.length, 3);
+  assert.equal(JSON.parse(terminal.outcome).ok, true);
+  assert.equal(JSON.parse(terminal.outcome).result.results.length, 3);
+  assert.ok(terminal.finished_at, 'The same receipt has a completed terminal outcome');
+  const logs = current.db.listRunnerLogs(20).filter(log => log.profile_id === agent.id && log.target_id === context.target_id);
+  assert.equal(logs.filter(log => log.status === 'ok').length, 1, 'Only the resumed turn emits a successful runner log');
+  assert.equal(logs.filter(log => log.status === 'blocked').length, 0, 'The admitted checkpoint is not cap-blocked');
+  assert.equal(current.db.getConsecutiveGroupAiTurns(), 1, 'No group replay or artificial counter changes');
+  assert.equal(current.db.getSetting('max_group_consecutive_ai_turns', ''), '1');
+  assert.equal(current.db.getProfileById(agent.id).backoff_until, null);
+  assert.equal(current.db.getConsecutiveDmAiTurns(agent.id, recipient.id), 1);
+
+  // A fresh receipt cannot borrow the trusted context from a recovered checkpoint.
+  const copied = current.runner.enqueueWakeup('admitted-cap', 'group_mention', {
+    ...context, target_id: 'admitted-copied-fresh-root', runner_turn: stopped.context.runner_turn,
+  }, { delayMs: 0 });
+  assert.ok(copied.event.id !== receipt.event.id);
+  assert.equal(copied.event.checkpoint_lease_token, null);
+  assert.equal((await current.runner.drainPendingWakeups()).reason, 'AI turn limit reached');
+  assert.equal(current.db.getRunnerWakeupById(copied.event.id).status, 'blocked');
+  assert.equal(current.db.getRunnerWakeupById(copied.event.id).checkpoint_lease_token, null);
+  assert.equal(providerCalls, 1);
+  assert.equal(issueCalls, 1);
+  assert.equal(remainingDmCount(), 1);
+
+  // A terminal receipt and invented lease do not authenticate caller-injected recovery.
+  const injected = await current.runner.runAgentTurn(agent.handle, 'group_mention', context, {
+    wakeup: { ...terminal, lease_token: 'invented-stale-lease', context: { ...context, runner_turn: stopped.context.runner_turn } },
+  });
+  assert.equal(injected.reason, 'AI turn limit reached');
+  assert.equal(providerCalls, 1);
+  assert.equal(issueCalls, 1);
+  assert.equal(remainingDmCount(), 1);
+
+  // The one successful resumed turn still writes genuine persisted cooldown activity.
+  current.db.setSetting('global_cooldown_sec', '3600');
+  const globalCooldown = await current.runner.runAgentTurn(agent.handle, 'dm', { target_id: 'admitted-cooldown-global' });
+  assert.equal(globalCooldown.reason, 'Global cooldown active');
+  current.db.setSetting('global_cooldown_sec', '0');
+  current.db.db.prepare('UPDATE profiles SET cooldown_sec = 3600 WHERE id = ?').run(agent.id);
+  const agentCooldown = await current.runner.runAgentTurn(agent.handle, 'dm', { target_id: 'admitted-cooldown-agent' });
+  assert.equal(agentCooldown.reason, 'Agent cooldown active');
+  assert.equal(providerCalls, 1);
+  assert.equal(issueCalls, 1);
+  assert.equal(remainingDmCount(), 1);
+});
+
+test('authenticated malformed checkpoints fail safely instead of becoming fresh cap-blocked', { timeout: 30_000 }, async t => {
+  let current = fixture(t, ['malformed-cap', 'malformed-recipient']);
+  const agent = current.db.getProfileByHandle('malformed-cap');
+  current.db.setSetting('max_group_consecutive_ai_turns', '1');
+  current.db.resetTurnCounters();
+  assert.equal(current.db.getConsecutiveGroupAiTurns(), 0);
+  let providerCalls = 0;
+  global.fetch = async () => {
+    providerCalls++;
+    return jsonActions([
+      { action: 'group_chat', content: 'First checkpointed group turn' },
+      { action: 'send_dm', to: 'malformed-recipient', content: 'Malformed checkpoint must not send this DM' },
+    ]);
+  };
+  const entered = deferred();
+  const release = deferred();
+  const originalCheckpoint = current.db.checkpointRunnerWakeup;
+  t.mock.method(current.db, 'checkpointRunnerWakeup', async (id, leaseToken, args) => {
+    const saved = await originalCheckpoint(id, leaseToken, args);
+    entered.resolve();
+    await release.promise;
+    return saved;
+  });
+  const receipt = current.runner.enqueueWakeup('malformed-cap', 'group_mention', { target_id: 'malformed-root' }, { delayMs: 0 });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await withDeadline(entered.promise, 'authenticated checkpoint write');
+  current.runner.stop();
+  release.resolve();
+  assert.deepEqual(await withDeadline(inFlight, 'stop after authentic checkpoint'), { skipped: true, reason: 'Runner stopped during turn' });
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.ok(stopped.checkpoint_lease_token, 'The accepted checkpoint write, not caller context, supplies durable provenance');
+  assert.equal(stopped.context.runner_turn.nextActionIndex, 1);
+  assert.equal(stopped.context.runner_turn.results.length, 1);
+  assert.equal(current.db.getConsecutiveGroupAiTurns(), 1);
+
+  current = current.reopen();
+  const malformed = {
+    ...stopped.context,
+    runner_turn: { ...stopped.context.runner_turn, nextActionIndex: 2 },
+  };
+  current.db.db.prepare('UPDATE runner_wake_events SET context_json = ? WHERE id = ? AND agent_id = ? AND checkpoint_lease_token = ?')
+    .run(JSON.stringify(malformed), receipt.event.id, agent.id, stopped.checkpoint_lease_token);
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const recovered = await withDeadline(current.runner.drainPendingWakeups(), 'malformed checkpoint recovery');
+  assert.match(recovered.error, /Cannot safely resume a malformed runner action checkpoint/);
+  assert.notEqual(recovered.reason, 'AI turn limit reached');
+  const failed = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(failed.status, 'pending');
+  assert.equal(failed.attempts, 1);
+  assert.equal(failed.lease_token, null);
+  assert.equal(failed.checkpoint_lease_token, stopped.checkpoint_lease_token);
+  assert.equal(providerCalls, 1);
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM group_messages WHERE content = ?').get('First checkpointed group turn').count, 1);
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM dms WHERE content = ?').get('Malformed checkpoint must not send this DM').count, 0);
+  const logs = current.db.listRunnerLogs(20).filter(log => log.profile_id === agent.id && log.target_id === 'malformed-root');
+  assert.equal(logs.filter(log => log.status === 'blocked').length, 0);
+  assert.equal(logs.filter(log => log.status === 'error').length, 1);
+  assert.equal(current.db.getSetting('max_group_consecutive_ai_turns', ''), '1');
 });
 
 test('different profile ownership survives repeated identity migration for a shared group event', async t => {
