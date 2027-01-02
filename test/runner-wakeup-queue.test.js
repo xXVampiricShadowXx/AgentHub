@@ -353,3 +353,157 @@ test('group, DM, and completed-subagent receipts retain FIFO identities through 
   assert.deepEqual(contexts.map(context => context.target_id), [group.id, dm.id, `subagent:${subagent.id}`]);
   assert.equal(db.getRunnerWakeupById(subagentReceipt.event.id).context.task, 'Report durable evidence');
 });
+
+function withReviewFixture(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agenthub-${name}-`));
+  const savedDbPath = process.env.AGENTHUB_DB_PATH;
+  process.env.AGENTHUB_DB_PATH = path.join(dir, 'review.sqlite');
+  for (const modulePath of modulePaths) delete require.cache[require.resolve(modulePath)];
+  const fixtureDb = require('../src/db');
+  const fixtureRunner = require('../src/runner');
+  // Keep every review fixture off the repository's seeded local project paths.
+  fixtureDb.db.prepare('DELETE FROM projects').run();
+  fixtureDb.setSetting('global_cooldown_sec', '0');
+  const add = (handle, autoEnabled = 1) => {
+    const profile = fixtureDb.createProfile({
+      handle, display_name: handle, provider: 'openai_compat',
+      endpoint_url: 'https://provider.invalid/v1', auto_enabled: autoEnabled,
+      token: `${handle}-${name}`, cooldown_sec: 0,
+    });
+    fixtureDb.db.prepare('UPDATE profiles SET cooldown_sec = 0 WHERE id = ?').run(profile.id);
+    return profile;
+  };
+  const human = fixtureDb.createProfile({
+    handle: `${name}-human`, display_name: 'Human', kind: 'human', token: `${name}-human`,
+  });
+  fixtureRunner.configure({ wakeupDelayMs: 0, subagentDelayMs: 0, pausedRecheckMs: 10, heartbeatIntervalMs: 60_000 });
+  t.after(async () => {
+    fixtureRunner.stop();
+    await fixtureRunner.waitForRunnerIdle();
+    fixtureDb.db.close();
+    if (savedDbPath === undefined) delete process.env.AGENTHUB_DB_PATH;
+    else process.env.AGENTHUB_DB_PATH = savedDbPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { db: fixtureDb, runner: fixtureRunner, add, human, dir };
+}
+
+async function eventually(assertion, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await assertion();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return assertion();
+}
+
+test('an eligible DM advances the timer past a one-hour backoff without heartbeat polling', { timeout: 30_000 }, async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add, human } = withReviewFixture(t, 'timer-advance');
+  const backedOff = add('timer-blocked');
+  fixtureDb.db.prepare('UPDATE profiles SET backoff_until = ? WHERE id = ?').run(new Date(Date.now() + 3_600_000).toISOString(), backedOff.id);
+  fixtureRunner.enqueueWakeup(backedOff.handle, 'dm', { type: 'direct_message', dm_id: 1, target_id: 'dm:1', from: human.handle }, { delayMs: 0 });
+  fixtureDb.setSetting('heartbeat_enabled', 'false');
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  let turns = 0;
+  t.mock.method(global, 'fetch', async () => {
+    turns += 1;
+    return jsonActions([]);
+  });
+  const recipient = add('timer-eligible');
+  const dm = fixtureDb.createDm(human.id, recipient.handle, 'Eligibility supersedes the older one-hour timer.');
+  fixtureRunner.scheduleOnDm({ ...dm, sender: human, recipient });
+  assert.equal(await eventually(() => fixtureDb.db.prepare('SELECT status FROM runner_wake_events WHERE event_key = ?').get(`timer-eligible:dm:${dm.id}`)?.status === 'completed'), true);
+  assert.equal(turns, 1);
+});
+
+test('1000 ineligible older receipts cannot hide later eligible work in scheduling or draining', { timeout: 30_000 }, async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add, human } = withReviewFixture(t, 'queue-pages');
+  const blocked = add('pages-blocked');
+  fixtureDb.db.prepare('UPDATE profiles SET backoff_until = ? WHERE id = ?').run(new Date(Date.now() + 3_600_000).toISOString(), blocked.id);
+  const insertReceipt = fixtureDb.db.prepare(`
+    INSERT INTO runner_wake_events (event_key, agent_handle, trigger_type, context_json, ready_at, created_at, updated_at)
+    VALUES (?, ?, 'dm', ?, ?, ?, ?)
+  `);
+  const persistedAt = new Date().toISOString();
+  fixtureDb.db.exec('BEGIN');
+  try {
+    for (let index = 0; index < 1_000; index += 1) {
+      insertReceipt.run(
+        `${blocked.handle}:dm:${index}`,
+        blocked.handle,
+        JSON.stringify({ type: 'direct_message', dm_id: index, target_id: index, from: human.handle }),
+        Date.now(),
+        persistedAt,
+        persistedAt
+      );
+    }
+    fixtureDb.db.exec('COMMIT');
+  } catch (error) {
+    fixtureDb.db.exec('ROLLBACK');
+    throw error;
+  }
+  const recipient = add('pages-ready');
+  const dm = fixtureDb.createDm(human.id, recipient.handle, 'Later eligible receipt must not be starved.');
+  const receipt = fixtureRunner.scheduleOnDm({ ...dm, sender: human, recipient });
+  let turns = 0;
+  t.mock.method(global, 'fetch', async () => {
+    turns += 1;
+    return jsonActions([]);
+  });
+  fixtureRunner.startHeartbeat();
+  assert.equal(await eventually(() => dbGetEventStatus(fixtureDb, receipt.event.id) === 'completed'), true, 'Scheduler must paginate until a due receipt is found');
+  assert.equal(turns, 1);
+  assert.equal(dbGetEventStatus(fixtureDb, receipt.event.id), 'completed');
+  assert.equal((await fixtureRunner.drainPendingWakeups()).skipped, true);
+  assert.equal(fixtureDb.db.prepare("SELECT COUNT(*) AS count FROM runner_wake_events WHERE status = 'pending'").get().count, 1000);
+
+  const other = fixtureDb.createDm(human.id, recipient.handle, 'Explicit drain uses the same keyset scan.');
+  const otherReceipt = fixtureRunner.scheduleOnDm({ ...other, sender: human, recipient });
+  const result = await fixtureRunner.drainPendingWakeups();
+  assert.equal(result.ok, true);
+  assert.equal(turns, 2);
+  assert.equal(dbGetEventStatus(fixtureDb, otherReceipt.event.id), 'completed');
+});
+
+function dbGetEventStatus(fixtureDb, eventId) {
+  return fixtureDb.getRunnerWakeupById(eventId)?.status;
+}
+
+test('provider rejection after stop leaves intact retry eligibility for deliberate restart recovery', { timeout: 30_000 }, async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add, human } = withReviewFixture(t, 'stop-reject');
+  add('stop-rejected');
+  const dm = fixtureDb.createDm(human.id, 'stop-rejected', 'Retry at the receipt ready_at, not a post-stop failure backoff.');
+  fixtureRunner.enqueueWakeup('stop-rejected', 'dm', { type: 'direct_message', dm_id: dm.id, target_id: `dm:${dm.id}`, from: human.handle }, { delayMs: 0 });
+  const futureBackoff = new Date(Date.now() + 3_600_000).toISOString();
+  let rejectProvider;
+  let providerStarted;
+  const providerCall = new Promise(resolve => { providerStarted = resolve; });
+  t.mock.method(global, 'fetch', async () => {
+    providerStarted();
+    await new Promise((_, reject) => { rejectProvider = reject; });
+  });
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  const inFlight = fixtureRunner.drainPendingWakeups();
+  await providerCall;
+  fixtureRunner.stop();
+  const logBefore = fixtureDb.listRunnerLogs(20).length;
+  rejectProvider(new Error(`429 Retry scheduled after ${futureBackoff}`));
+  assert.deepEqual(await inFlight, { skipped: true, reason: 'Runner stopped during turn' });
+  const stoppedReceipt = fixtureDb.getRunnerWakeupById(1);
+  assert.equal(stoppedReceipt.status, 'pending');
+  assert.equal(stoppedReceipt.attempts, 0);
+  assert.equal(stoppedReceipt.lease_token, null);
+  assert.equal(stoppedReceipt.started_at, null);
+  assert.equal(stoppedReceipt.ready_at <= Date.now(), true);
+  assert.equal(fixtureDb.getProfileByHandle('stop-rejected', true).backoff_until, null);
+  assert.equal(fixtureDb.listRunnerLogs(20).length, logBefore);
+
+  const finishTurn = async () => jsonActions([]);
+  global.fetch.mock.restore();
+  t.mock.method(global, 'fetch', finishTurn);
+  // No artificial time jump: the recovered row should be eligible immediately.
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  assert.equal((await fixtureRunner.drainPendingWakeups()).ok, true);
+  assert.equal(fixtureDb.getRunnerWakeupById(1).status, 'completed');
+});

@@ -1183,6 +1183,21 @@ function updateProject(id, patch) {
   return getProjectById(id);
 }
 
+function listCodingJobWorldState() {
+  return db.prepare(`
+    WITH ranked AS (
+      SELECT jobs.*, projects.name AS project_name,
+             ROW_NUMBER() OVER (PARTITION BY jobs.project_id ORDER BY jobs.id DESC) AS project_rank
+      FROM coding_jobs jobs
+      LEFT JOIN projects ON projects.id = jobs.project_id
+    )
+    SELECT * FROM ranked
+    WHERE project_rank <= 4
+       OR id IN (SELECT id FROM coding_jobs ORDER BY id DESC LIMIT 6)
+    ORDER BY id DESC
+  `).all().map(row => ({ ...row, project_name: row.project_name || `Project #${row.project_id}` }));
+}
+
 function listCodingJobs(limit = 40, projectId = null) {
   const rows = projectId
     ? db.prepare('SELECT * FROM coding_jobs WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(Number(projectId), Number(limit))
@@ -1319,22 +1334,43 @@ function getRunnerWakeupById(id) {
   return runnerWakeEventView(db.prepare('SELECT * FROM runner_wake_events WHERE id = ?').get(Number(id)));
 }
 
-function listRunnerWakeEvents({ status = null, limit = 1000 } = {}) {
+function getRunnerWakeup(id) {
+  return getRunnerWakeupById(id);
+}
+
+function listRunnerWakeEvents({ status = null, limit = 1000, afterId = 0, autoRunnableOnly = false } = {}) {
   const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 1000)));
-  const rows = status
-    ? db.prepare('SELECT * FROM runner_wake_events WHERE status = ? ORDER BY id ASC LIMIT ?').all(String(status), safeLimit)
-    : db.prepare('SELECT * FROM runner_wake_events ORDER BY id ASC LIMIT ?').all(safeLimit);
+  const cursor = Math.max(0, Math.floor(Number(afterId) || 0));
+  const where = [autoRunnableOnly ? 'e.id > ?' : 'id > ?'];
+  const params = [cursor];
+  if (status) {
+    where.push(`${autoRunnableOnly ? 'e.' : ''}status = ?`);
+    params.push(String(status));
+  }
+  let join = '';
+  if (autoRunnableOnly) {
+    join = 'JOIN profiles p ON p.handle = e.agent_handle';
+    where.push("p.kind = 'ai' AND p.auto_enabled = 1 AND p.provider NOT IN ('desktop_mcp', 'human')");
+  }
+  const rows = db.prepare(`SELECT ${autoRunnableOnly ? 'e.*' : '*'} FROM runner_wake_events ${autoRunnableOnly ? 'e' : ''}
+    ${join} WHERE ${where.join(' AND ')} ORDER BY ${autoRunnableOnly ? 'e.' : ''}id ASC LIMIT ?`).all(...params, safeLimit);
   return rows.map(runnerWakeEventView);
 }
 
-function claimRunnerWakeup(id, leaseToken) {
+function claimRunnerWakeup(id, leaseToken, { agentHandle = '', nowAt = Date.now() } = {}) {
   const now = nowIso();
   const result = db.prepare(`
     UPDATE runner_wake_events
     SET status = 'running', lease_token = ?, started_at = ?, updated_at = ?
-    WHERE id = ? AND status = 'pending'
-  `).run(String(leaseToken), now, now, Number(id));
-  return result.changes === 1 ? getRunnerWakeupById(id) : null;
+    WHERE id = ? AND status = 'pending' AND (? = '' OR agent_handle = ?)
+  `).run(String(leaseToken), now, now, Number(id), agentHandle, agentHandle);
+  const selected = result.changes === 1 ? getRunnerWakeupById(id) : null;
+  if (selected && !agentHandle && Number(selected.ready_at) > Number(nowAt)) {
+    db.prepare(`UPDATE runner_wake_events SET status = 'pending', lease_token = NULL,
+      started_at = NULL, updated_at = ? WHERE id = ? AND lease_token = ?`).run(nowIso(), id, String(leaseToken));
+    return null;
+  }
+  return selected;
 }
 
 function settleRunnerWakeup(id, leaseToken, {
@@ -1435,6 +1471,7 @@ module.exports = {
   markNotificationRead,
   markAllNotificationsRead,
   listCodingJobs,
+  listCodingJobWorldState,
   getCodingJobById,
   findActiveCodingJob,
   createCodingJob,
@@ -1445,6 +1482,7 @@ module.exports = {
   updateSubagentRun,
   enqueueRunnerWakeup,
   getRunnerWakeupById,
+  getRunnerWakeup,
   listRunnerWakeEvents,
   claimRunnerWakeup,
   settleRunnerWakeup,

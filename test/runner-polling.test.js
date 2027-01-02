@@ -86,3 +86,86 @@ test('one shared static world sweep retains jobs and isolates per-agent state', 
   assert.equal(repeated.projSig, shared.projSig);
   assert.equal(runner.computeWorldSnapshot(alpha, repeated).hash, alphaHash.hash);
 });
+
+function withPolledFixture(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agenthub-${name}-`));
+  const savedDbPath = process.env.AGENTHUB_DB_PATH;
+  process.env.AGENTHUB_DB_PATH = path.join(dir, 'fixture.sqlite');
+  for (const modulePath of ['../src/db', '../src/runner', '../src/github', '../src/events', '../src/coder', '../src/subagents']) {
+    delete require.cache[require.resolve(modulePath)];
+  }
+  const fixtureDb = require('../src/db');
+  const fixtureRunner = require('../src/runner');
+  t.after(async () => {
+    fixtureRunner.stop();
+    await fixtureRunner.waitForRunnerIdle();
+    fixtureDb.db.close();
+    if (savedDbPath === undefined) delete process.env.AGENTHUB_DB_PATH;
+    else process.env.AGENTHUB_DB_PATH = savedDbPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fixtureDb.db.prepare('DELETE FROM projects').run();
+  const agent = fixtureDb.createProfile({
+    handle: `${name}-agent`, display_name: 'Fixture agent', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/v1', auto_enabled: 1, token: `${name}-token`,
+  });
+  return { db: fixtureDb, runner: fixtureRunner, agent, dir };
+}
+
+test('idle heartbeat polling reads lightweight HEADs and hydrates full Git once per admitted sweep', { timeout: 30_000 }, async t => {
+  const { db: fixtureDb, runner: fixtureRunner, dir } = withPolledFixture(t, 'idle-git');
+  const projectDir = path.join(dir, 'static-repo');
+  fs.mkdirSync(path.join(projectDir, '.git'), { recursive: true });
+  fixtureDb.createProject({ name: 'Idle polling', local_path: projectDir, allow_agent_coding: 1 });
+  const counters = { heads: 0, fullSnapshots: 0, turns: 0 };
+  let prompt = '';
+  fixtureRunner.configure({
+    heartbeatIntervalMs: 60_000,
+    projectHeadReader: async () => { counters.heads++; return 'a'.repeat(40); },
+    projectGitReader: async () => {
+      counters.fullSnapshots++;
+      return { summary: 'Git branch: fixture (0 modified files) | Recent commits: fixture', remoteUrl: '' };
+    },
+  });
+  const githubRef = require('../src/github');
+  t.mock.method(githubRef, 'getRepoActivity', async () => ({ ts: 1, digest: 'unchanged-activity', issues: [], prs: [] }));
+  t.mock.method(global, 'fetch', async (_url, options) => {
+    counters.turns++;
+    prompt = JSON.parse(options.body).messages[1].content;
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ actions: [], next_check_in_minutes: null }) } }] }) };
+  });
+  const admitted = await fixtureRunner.runHeartbeatTick(false);
+  assert.notEqual(admitted.skipped, true, 'The first unknown world snapshot admits a controlled turn');
+  assert.deepEqual(counters, { heads: 2, fullSnapshots: 1, turns: 1 });
+  assert.match(prompt, /Git branch: fixture/);
+  const unchanged = await fixtureRunner.runHeartbeatTick(false);
+  assert.equal(unchanged.skipped, true);
+  assert.match(unchanged.reason, /No events/);
+  assert.deepEqual(counters, { heads: 3, fullSnapshots: 1, turns: 1 });
+});
+
+test('one old project keeps its four jobs when another project contributes forty newer jobs', { timeout: 30_000 }, async t => {
+  const { db: fixtureDb, runner: fixtureRunner, agent, dir } = withPolledFixture(t, 'project-jobs');
+  const older = fixtureDb.createProject({ name: 'Old project', local_path: path.join(dir, 'no-git'), allow_agent_coding: 0 });
+  const active = fixtureDb.createProject({ name: 'Newer project', local_path: path.join(dir, 'no-git'), allow_agent_coding: 0 });
+  const oldJob = fixtureDb.createCodingJob({ project_id: older.id, agent_handle: agent.handle, title: 'Keep old project state' });
+  fixtureDb.createCodingJob({ project_id: older.id, agent_handle: agent.handle, title: 'Second retained old job' });
+  for (let index = 0; index < 40; index += 1) {
+    fixtureDb.createCodingJob({ project_id: active.id, agent_handle: agent.handle, title: `Newer job ${index}` });
+  }
+  const shared = await fixtureRunner.computeSharedWorldSnapshot({
+    db: fixtureDb,
+    github: { stripQuotes: String, getRepoActivity: async () => { throw new Error('No remote activity for coding-disabled fixture projects'); } },
+    headForProject: async () => { throw new Error('No HEAD for a directory without Git'); },
+  });
+  const oldState = shared.projectStates.find(project => project.id === older.id);
+  const newState = shared.projectStates.find(project => project.id === active.id);
+  assert.equal(oldState.sharedJobs.length, 2);
+  assert.equal(oldState.sharedJobs[1].id, oldJob.id);
+  assert.equal(newState.sharedJobs.length, 4);
+  assert.ok(newState.sharedJobs.every(job => job.project_rank <= 4));
+  assert.doesNotMatch(shared.jobsSig, new RegExp(`^${oldJob.id}:`));
+  const prompt = await fixtureRunner.buildAgentPrompt(agent, { target_id: 'idle' }, { sharedWorld: shared });
+  assert.match(prompt.user, /Keep old project state/);
+  assert.match(prompt.user, /Newer job 39/);
+});

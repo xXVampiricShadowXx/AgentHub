@@ -30,6 +30,8 @@ let started = false;
 let stopEpoch = 0;
 const idleWaiters = new Set();
 let isBusy = false;
+let projectHeadReader = null;
+let projectGitReader = null;
 
 
 function parseRetryTime(value) {
@@ -59,12 +61,20 @@ function isAutoRunnableAgent(agent) {
   return Boolean(agent && agent.kind === 'ai' && agent.auto_enabled && agent.provider !== 'desktop_mcp' && agent.provider !== 'human');
 }
 
-function nextEligibleAt(agentOrHandle, now = Date.now()) {
+function nextEligibleAt(agentOrHandle, now = Date.now(), eligibility = null) {
   const agent = typeof agentOrHandle === 'string' ? db.getProfileByHandle(agentOrHandle, true) : agentOrHandle;
   if (!agent) return now;
-  const settings = db.getAllSettings();
-  const globalReady = lastGlobalActivityAt() + Math.max(0, Number(settings.global_cooldown_sec || 0)) * 1000;
-  const agentReady = lastAgentActivityAt(agent.id) + Math.max(0, Number(agent.cooldown_sec || 0)) * 1000;
+  if (eligibility && eligibility.globalReadyAt === undefined) {
+    const settings = db.getAllSettings();
+    eligibility.globalReadyAt = lastGlobalActivityAt() + Math.max(0, Number(settings.global_cooldown_sec || 0)) * 1000;
+  }
+  const globalReady = eligibility?.globalReadyAt ?? lastGlobalActivityAt()
+    + Math.max(0, Number(db.getAllSettings().global_cooldown_sec || 0)) * 1000;
+  let agentReady = eligibility?.agentReadyAt.get(agent.id);
+  if (agentReady === undefined) {
+    agentReady = lastAgentActivityAt(agent.id) + Math.max(0, Number(agent.cooldown_sec || 0)) * 1000;
+    eligibility?.agentReadyAt.set(agent.id, agentReady);
+  }
   return Math.max(now, globalReady, agentReady, parseRetryTime(agent.backoff_until));
 }
 
@@ -523,6 +533,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   isBusy = true;
   events.broadcast('runner_status', getRunnerStatus());
   try {
+    if (sharedWorld) await hydrateSharedWorldSnapshots(sharedWorld);
     const { system, user } = await buildAgentPrompt(agent, context, { sharedWorld });
     const raw = await callProvider(agent, system, user);
     const { actions: actionList, next_check_in_minutes } = parseJsonResponse(raw);
@@ -545,7 +556,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       }
     }
 
-    const postSnap = computeWorldSnapshot(agent, await computeSharedWorldSnapshot());
+    const postSnap = computeWorldSnapshot(agent, await computeSharedWorldSnapshot({ includeGitSnapshots: false }));
     const nextCheckinAt = next_check_in_minutes ? new Date(Date.now() + next_check_in_minutes * 60000).toISOString() : null;
     const updatedProf = db.updateProfileSchedule(agent.id, {
       next_checkin_at: nextCheckinAt,
@@ -563,6 +574,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     events.broadcast('runner_status', getRunnerStatus());
     return { ok: true, result: { action: summaryAction, detail: summaryDetail, results } };
   } catch (err) {
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     // A failed automatic turn leaves the event unread. Give the host a
     // chance to recover instead of starting the same CLI on every tick.
     const backoffIso = parseRateLimitBackoffIso(err.message)
@@ -634,12 +646,13 @@ function readSharedWorldCounts(dbRef = db) {
 async function computeSharedWorldSnapshot({
   db: dbRef = db,
   github: githubRef = github,
-  headForProject = watcherHead,
+  headForProject = projectHeadReader || watcherHead,
   gitSnapshot = getGitSnapshot,
+  includeGitSnapshots = true,
 } = {}) {
-  const counts = readSharedWorldCounts(dbRef) || {};
   const projects = dbRef.listProjects();
-  const codingJobs = dbRef.listCodingJobs();
+  const counts = readSharedWorldCounts(dbRef) || {};
+  const codingJobs = dbRef.listCodingJobWorldState();
   const jobsSig = codingJobs.slice(0, 6).map((j) => `${j.id}:${j.status}`).join(',');
   const projectStates = [];
   const signatureParts = [];
@@ -648,8 +661,8 @@ async function computeSharedWorldSnapshot({
     const hasGit = Boolean(dir && fs.existsSync(path.join(dir, '.git')));
     const head = hasGit ? await headForProject(dir) : '';
     const activity = project.allow_agent_coding ? await githubRef.getRepoActivity(project) : null;
-    const sharedGitSnapshot = await gitSnapshot(project);
-    const sharedJobs = codingJobs.filter(job => job.project_id === project.id).slice(0, 4);
+    const sharedGitSnapshot = includeGitSnapshots ? await gitSnapshot(project) : null;
+    const sharedJobs = codingJobs.filter(job => job.project_id === project.id && job.project_rank <= 4);
     projectStates.push({ ...project, sharedGitSnapshot, sharedActivity: activity, sharedJobs });
     signatureParts.push(`${project.id}:${project.updated_at}:${head}:${activity?.digest || ''}`);
   }
@@ -663,8 +676,16 @@ async function computeSharedWorldSnapshot({
   };
 }
 
+async function hydrateSharedWorldSnapshots(sharedWorld) {
+  if (!sharedWorld?.projectStates) return sharedWorld;
+  for (const project of sharedWorld.projectStates) {
+    project.sharedGitSnapshot ??= await (projectGitReader || getGitSnapshot)(project);
+  }
+  return sharedWorld;
+}
+
 async function projectSignature() {
-  return (await computeSharedWorldSnapshot()).projSig;
+  return (await computeSharedWorldSnapshot({ includeGitSnapshots: false })).projSig;
 }
 
 function computeWorldSnapshot(agent, sharedWorld = null, { db: dbRef = db } = {}) {
@@ -714,7 +735,7 @@ async function runHeartbeatTick(force = false) {
     if (candidate.backoff_until && new Date(candidate.backoff_until).getTime() > now) continue;
 
     const selfDue = candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now;
-    sharedWorld ??= await computeSharedWorldSnapshot();
+    sharedWorld ??= await computeSharedWorldSnapshot({ includeGitSnapshots: false });
     const snap = computeWorldSnapshot(candidate, sharedWorld);
 
     const worldChanged = !candidate.last_world_hash || snap.hash !== candidate.last_world_hash;
@@ -762,6 +783,37 @@ function scheduleDrainAt(targetAt) {
   }, Math.min(2_147_483_647, Math.max(0, target - Date.now())));
 }
 
+function readWakeCandidates({ findEligible = false } = {}) {
+  let afterId = 0;
+  let earliest = Infinity;
+  let hasPending = false;
+  const now = Date.now();
+  const eligibility = { agentReadyAt: new Map(), agents: new Map() };
+  while (true) {
+    const page = db.listRunnerWakeEvents({ status: 'pending', afterId, limit: 100, autoRunnableOnly: true });
+    if (!page.length) break;
+    hasPending = true;
+    for (const event of page) {
+      afterId = event.id;
+      let agent = eligibility.agents.get(event.agent_handle);
+      if (agent === undefined) {
+        agent = db.getProfileByHandle(event.agent_handle, true);
+        eligibility.agents.set(event.agent_handle, agent);
+      }
+      if (!isAutoRunnableAgent(agent)) continue;
+      const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now, eligibility));
+      if (dueAt > now) {
+        earliest = Math.min(earliest, dueAt);
+      } else if (findEligible) {
+        return { candidate: event, earliest, hasPending, readyAt: dueAt, agent };
+      } else {
+        return { candidate: null, earliest: now, hasPending };
+      }
+    }
+  }
+  return { candidate: null, earliest, hasPending };
+}
+
 function getPendingWakeups() {
   return db.listRunnerWakeEvents({ status: 'pending' }).map(event => ({
     ...event,
@@ -772,22 +824,16 @@ function getPendingWakeups() {
 }
 
 function scheduleDrain() {
-  if (!started || isBusy || isDraining || drainTimer) return;
+  if (!started || isBusy || isDraining) return;
   const settings = db.getAllSettings();
-  const pending = db.listRunnerWakeEvents({ status: 'pending' });
-  if (!pending.length) return;
+  const { earliest, hasPending } = readWakeCandidates();
   const now = Date.now();
   if (settings.runner_paused) {
     scheduleDrainAt(now + pausedRecheckMs);
     return;
   }
-  let earliest = Infinity;
-  for (const event of pending) {
-    const agent = db.getProfileByHandle(event.agent_handle, true);
-    if (!isAutoRunnableAgent(agent)) continue;
-    earliest = Math.min(earliest, Math.max(event.ready_at, nextEligibleAt(agent, now)));
-  }
   if (earliest < Infinity) scheduleDrainAt(earliest);
+  else if (hasPending) scheduleDrainAt(Date.now() + pausedRecheckMs);
 }
 
 function enqueueWakeup(handle, triggerType, context = {}, { delayMs = wakeupDelayMs } = {}) {
@@ -826,12 +872,11 @@ async function drainPendingWakeups() {
     return { skipped: true, reason: 'Runner is paused' };
   }
 
+  const { candidate, earliest, hasPending } = readWakeCandidates({ findEligible: true });
   const now = Date.now();
-  const pending = db.listRunnerWakeEvents({ status: 'pending' });
-  let earliest = Infinity;
+  const pending = candidate ? [candidate] : [];
   for (const event of pending) {
     const agent = db.getProfileByHandle(event.agent_handle, true);
-    if (!isAutoRunnableAgent(agent)) continue;
     const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now));
     if (dueAt > now) {
       earliest = Math.min(earliest, dueAt);
@@ -840,7 +885,7 @@ async function drainPendingWakeups() {
 
     const leaseToken = crypto.randomUUID();
     isDraining = true;
-    const claimed = db.claimRunnerWakeup(event.id, leaseToken);
+    const claimed = db.claimRunnerWakeup(event.id, leaseToken, { agentHandle: event.agent_handle });
     if (!claimed) {
       isDraining = false;
       continue;
@@ -964,6 +1009,10 @@ function configure(options = {}) {
   pausedRecheckMs = finite(options.pausedRecheckMs, pausedRecheckMs, 10);
   heartbeatIntervalMs = finite(options.heartbeatIntervalMs, heartbeatIntervalMs, 20);
   maxWakeupAttempts = Math.floor(finite(options.maxWakeupAttempts, maxWakeupAttempts, 1));
+  if (options.projectHeadReader !== undefined && typeof options.projectHeadReader !== 'function') throw new Error('projectHeadReader must be a function');
+  if (options.projectGitReader !== undefined && typeof options.projectGitReader !== 'function') throw new Error('projectGitReader must be a function');
+  if (options.projectHeadReader) projectHeadReader = options.projectHeadReader;
+  if (options.projectGitReader) projectGitReader = options.projectGitReader;
 }
 
 function resetForTest() {
@@ -977,6 +1026,8 @@ function resetForTest() {
   pausedRecheckMs = DEFAULT_PAUSED_RECHECK_MS;
   heartbeatIntervalMs = 20000;
   maxWakeupAttempts = 3;
+  projectHeadReader = null;
+  projectGitReader = null;
 }
 
 function scheduleOnGroupMessage(msg) {
@@ -1099,6 +1150,7 @@ module.exports = {
   stop,
   buildAgentPrompt,
   computeSharedWorldSnapshot,
+  runHeartbeatTick,
   computeWorldSnapshot,
   getRunnerStatus,
 };
