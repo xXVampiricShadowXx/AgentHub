@@ -44,8 +44,8 @@ function parseRetryTime(value) {
 
 function persistedLastRunAt(profileId = null) {
   const row = profileId
-    ? db.db.prepare("SELECT created_at FROM runner_log WHERE profile_id = ? AND status = 'ok' AND trigger_type <> 'write_bio' ORDER BY id DESC LIMIT 1").get(Number(profileId))
-    : db.db.prepare("SELECT created_at FROM runner_log WHERE status = 'ok' AND trigger_type <> 'write_bio' ORDER BY id DESC LIMIT 1").get();
+    ? db.db.prepare("SELECT created_at FROM runner_log WHERE profile_id = ? AND status = 'ok' AND trigger_type NOT IN ('write_bio', 'coding_job', 'subagent') ORDER BY id DESC LIMIT 1").get(Number(profileId))
+    : db.db.prepare("SELECT created_at FROM runner_log WHERE status = 'ok' AND trigger_type NOT IN ('write_bio', 'coding_job', 'subagent') ORDER BY id DESC LIMIT 1").get();
   return parseRetryTime(row?.created_at);
 }
 
@@ -563,6 +563,7 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
       backoff_until: null,
       last_world_hash: postSnap.hash,
     });
+    if (force && agent.backoff_until) db.releaseRunnerBackoffWakeups(agent.handle);
     events.broadcast('profile_changed', updatedProf);
 
     lastRunByProfile.set(agent.id, Date.now());
@@ -703,6 +704,7 @@ function computeWorldSnapshot(agent, sharedWorld = null, { db: dbRef = db } = {}
 }
 
 async function runHeartbeatTick(force = false) {
+  const heartbeatEpoch = stopEpoch;
   if (started) scheduleDrain();
   const settings = db.getAllSettings();
   if (!force) {
@@ -736,6 +738,7 @@ async function runHeartbeatTick(force = false) {
 
     const selfDue = candidate.next_checkin_at && new Date(candidate.next_checkin_at).getTime() <= now;
     sharedWorld ??= await computeSharedWorldSnapshot({ includeGitSnapshots: false });
+    if (heartbeatEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during heartbeat snapshot' };
     const snap = computeWorldSnapshot(candidate, sharedWorld);
 
     const worldChanged = !candidate.last_world_hash || snap.hash !== candidate.last_world_hash;
@@ -907,15 +910,20 @@ async function drainPendingWakeups() {
         } else {
           const failed = result?.ok === false;
           const attempts = claimed.attempts + (failed ? 1 : 0);
-          const retryAt = Math.max(
+          const retryBaseAt = Math.max(
             parseRetryTime(result?.next_eligible_at),
-            parseRetryTime(result?.reason),
-            parseRetryTime(db.getProfileByHandle(claimed.agent_handle, true)?.backoff_until)
+            parseRetryTime(result?.reason)
           );
+          const profileBackoffAt = parseRetryTime(db.getProfileByHandle(claimed.agent_handle, true)?.backoff_until);
+          const retryAt = Math.max(retryBaseAt, profileBackoffAt);
+          const settledAt = Date.now();
           const pendingRetry = !failed || attempts < maxWakeupAttempts;
           db.settleRunnerWakeup(claimed.id, leaseToken, {
             status: pendingRetry ? 'pending' : 'failed',
-            readyAt: pendingRetry ? (retryAt > Date.now() ? retryAt : Date.now() + pausedRecheckMs) : Date.now(),
+            readyAt: pendingRetry ? (retryAt > settledAt ? retryAt : settledAt + pausedRecheckMs) : settledAt,
+            backoffBaseReadyAt: pendingRetry && profileBackoffAt > settledAt && retryAt === profileBackoffAt
+              ? Math.max(retryBaseAt, settledAt)
+              : null,
             error: result?.error || result?.reason || 'Wake event did not run.',
             outcome: result || {},
             incrementAttempt: failed,
@@ -1092,7 +1100,7 @@ function getRunnerStatus() {
     drain_timer_active: Boolean(drainTimer),
     pending_wakeups: getPendingWakeups(),
     running_wakeups: db.listRunnerWakeEvents({ status: 'running' }),
-    wake_event_outcomes: db.listRunnerWakeEvents({ limit: 100 }).filter(event => ['completed', 'failed', 'blocked'].includes(event.status)),
+    wake_event_outcomes: db.listRunnerWakeOutcomes({ limit: 100 }),
     consecutive_group_ai_turns: db.getConsecutiveGroupAiTurns(),
     recent_logs: db.listRunnerLogs(25),
   };

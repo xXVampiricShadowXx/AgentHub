@@ -9,6 +9,12 @@ process.env.AGENTHUB_DB_PATH = path.join(tempDir, 'fixture.sqlite');
 const db = require('../src/db');
 const runner = require('../src/runner');
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(res => { resolve = res; });
+  return { promise, resolve };
+}
+
 const addProfile = (handle, kind = 'ai') => db.createProfile({
   handle, display_name: handle, kind, provider: kind === 'ai' ? 'openai_compat' : 'human',
   endpoint_url: 'https://provider.invalid/v1', auto_enabled: kind === 'ai' ? 1 : 0,
@@ -169,3 +175,59 @@ test('one old project keeps its four jobs when another project contributes forty
   assert.match(prompt.user, /Keep old project state/);
   assert.match(prompt.user, /Newer job 39/);
 });
+
+for (const mode of ['direct', 'interval']) {
+  test(`stop during an asynchronous heartbeat snapshot prevents a post-stop ${mode} turn`, { timeout: 30_000 }, async t => {
+    const { db: fixtureDb, runner: fixtureRunner, agent, dir } = withPolledFixture(t, `stop-snapshot-${mode}`);
+    const projectDir = path.join(dir, 'static-repo');
+    fs.mkdirSync(path.join(projectDir, '.git'), { recursive: true });
+    fixtureDb.createProject({ name: 'Stopped snapshot', local_path: projectDir, allow_agent_coding: 1 });
+    fixtureRunner.configure({
+      heartbeatIntervalMs: mode === 'interval' ? 20 : 60_000,
+      projectHeadReader: async () => 'a'.repeat(40),
+      projectGitReader: async () => ({ summary: 'must not hydrate after stop', remoteUrl: '' }),
+    });
+    const snapshotStarted = deferred();
+    const releaseSnapshot = deferred();
+    const githubRef = require('../src/github');
+    t.mock.method(githubRef, 'getRepoActivity', async () => {
+      snapshotStarted.resolve();
+      await releaseSnapshot.promise;
+      return { ts: 1, digest: 'released-after-stop', issues: [], prs: [] };
+    });
+    let providerCalls = 0;
+    t.mock.method(global, 'fetch', async () => {
+      providerCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: JSON.stringify({
+          actions: [{ action: 'update_status', status_text: 'post-stop action ran' }],
+          next_check_in_minutes: 5,
+        }) } }] }),
+      };
+    });
+    fixtureRunner.startHeartbeat({ drainImmediately: false });
+    const directTick = mode === 'direct' ? fixtureRunner.runHeartbeatTick(false) : null;
+    await snapshotStarted.promise;
+    fixtureRunner.stop();
+    const before = fixtureDb.db.prepare('SELECT next_checkin_at, backoff_until, last_world_hash, status_text FROM profiles WHERE id = ?').get(agent.id);
+    const logCount = fixtureDb.listRunnerLogs(20).length;
+    releaseSnapshot.resolve();
+    if (directTick) {
+      const result = await directTick;
+      assert.equal(result.skipped, true);
+      assert.match(result.reason, /stopped during heartbeat snapshot/i);
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(providerCalls, 0, 'The released snapshot must not admit a provider turn after stop');
+    assert.deepEqual(
+      fixtureDb.db.prepare('SELECT next_checkin_at, backoff_until, last_world_hash, status_text FROM profiles WHERE id = ?').get(agent.id),
+      before,
+      'No action or schedule mutation is allowed after the stopped snapshot completes'
+    );
+    assert.equal(fixtureDb.listRunnerLogs(20).length, logCount);
+    assert.equal(fixtureRunner.getRunnerStatus().drain_timer_active, false);
+    assert.equal(fixtureRunner.getRunnerStatus().heartbeat_timer_active, false);
+  });
+}

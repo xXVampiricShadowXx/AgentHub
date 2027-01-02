@@ -155,6 +155,7 @@ function initSchema() {
       context_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed', 'blocked')),
       ready_at INTEGER NOT NULL,
+      backoff_base_ready_at INTEGER,
       attempts INTEGER NOT NULL DEFAULT 0,
       lease_token TEXT,
       last_error TEXT NOT NULL DEFAULT '',
@@ -180,6 +181,7 @@ function initSchema() {
   try { db.exec("ALTER TABLE profiles ADD COLUMN next_checkin_at TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN backoff_until TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN last_world_hash TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN backoff_base_ready_at INTEGER"); } catch {}
 }
 
 function nowIso() {
@@ -1357,6 +1359,13 @@ function listRunnerWakeEvents({ status = null, limit = 1000, afterId = 0, autoRu
   return rows.map(runnerWakeEventView);
 }
 
+function listRunnerWakeOutcomes({ limit = 100 } = {}) {
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 100)));
+  const rows = db.prepare(`SELECT * FROM runner_wake_events
+    WHERE status IN ('completed', 'failed', 'blocked') ORDER BY id DESC LIMIT ?`).all(safeLimit);
+  return rows.map(runnerWakeEventView);
+}
+
 function claimRunnerWakeup(id, leaseToken, { agentHandle = '', nowAt = Date.now() } = {}) {
   const now = nowIso();
   const result = db.prepare(`
@@ -1379,18 +1388,23 @@ function settleRunnerWakeup(id, leaseToken, {
   error = '',
   outcome = '',
   incrementAttempt = false,
+  backoffBaseReadyAt = null,
 } = {}) {
   if (!['pending', 'completed', 'failed', 'blocked'].includes(status)) throw new Error(`Invalid wake outcome: ${status}`);
   const now = nowIso();
+  const normalizedBackoffBase = backoffBaseReadyAt === null || backoffBaseReadyAt === undefined
+    ? null
+    : Math.max(0, Number(backoffBaseReadyAt) || Date.now());
   const result = db.prepare(`
     UPDATE runner_wake_events
-    SET status = ?, ready_at = ?, attempts = attempts + ?, lease_token = NULL,
+    SET status = ?, ready_at = ?, backoff_base_ready_at = ?, attempts = attempts + ?, lease_token = NULL,
         last_error = ?, outcome = ?, updated_at = ?, started_at = NULL,
         finished_at = ?
     WHERE id = ? AND status = 'running' AND lease_token = ?
   `).run(
     status,
     Math.max(0, Number(readyAt) || Date.now()),
+    normalizedBackoffBase,
     incrementAttempt ? 1 : 0,
     String(error || '').slice(0, 2000),
     typeof outcome === 'string' ? outcome.slice(0, 4000) : JSON.stringify(outcome || {}).slice(0, 4000),
@@ -1400,6 +1414,15 @@ function settleRunnerWakeup(id, leaseToken, {
     String(leaseToken)
   );
   return result.changes === 1 ? getRunnerWakeupById(id) : null;
+}
+
+function releaseRunnerBackoffWakeups(agentHandle, nowAt = Date.now()) {
+  const result = db.prepare(`
+    UPDATE runner_wake_events
+    SET ready_at = MAX(?, backoff_base_ready_at), backoff_base_ready_at = NULL, updated_at = ?
+    WHERE agent_handle = ? AND status = 'pending' AND backoff_base_ready_at IS NOT NULL
+  `).run(Math.max(0, Number(nowAt) || Date.now()), nowIso(), normalizeHandle(agentHandle));
+  return result.changes;
 }
 
 function recoverRunnerWakeups() {
@@ -1484,7 +1507,9 @@ module.exports = {
   getRunnerWakeupById,
   getRunnerWakeup,
   listRunnerWakeEvents,
+  listRunnerWakeOutcomes,
   claimRunnerWakeup,
   settleRunnerWakeup,
+  releaseRunnerBackoffWakeups,
   recoverRunnerWakeups,
 };

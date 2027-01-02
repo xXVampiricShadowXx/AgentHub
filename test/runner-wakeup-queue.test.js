@@ -507,3 +507,107 @@ test('provider rejection after stop leaves intact retry eligibility for delibera
   assert.equal((await fixtureRunner.drainPendingWakeups()).ok, true);
   assert.equal(fixtureDb.getRunnerWakeupById(1).status, 'completed');
 });
+
+test('runner status selects the newest terminal outcomes before its history limit without changing pending FIFO', async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add } = withReviewFixture(t, 'outcome-history');
+  const agent = add('outcome-history-agent');
+  const insertReceipt = fixtureDb.db.prepare(`
+    INSERT INTO runner_wake_events (
+      event_key, agent_handle, trigger_type, context_json, status, ready_at,
+      outcome, created_at, updated_at, finished_at
+    ) VALUES (?, ?, 'dm', '{}', ?, 0, ?, ?, ?, ?)
+  `);
+  const persistedAt = new Date().toISOString();
+  fixtureDb.db.exec('BEGIN');
+  let failureId;
+  try {
+    for (let index = 0; index < 120; index += 1) {
+      const status = index % 10 === 0 ? 'pending' : 'completed';
+      insertReceipt.run(
+        `${agent.handle}:dm:${index}`, agent.handle, status,
+        status === 'completed' ? 'historical success' : '',
+        persistedAt, persistedAt, status === 'pending' ? null : persistedAt
+      );
+    }
+    insertReceipt.run(
+      `${agent.handle}:dm:latest-failure`, agent.handle, 'failed', 'latest provider failure',
+      persistedAt, persistedAt, persistedAt
+    );
+    failureId = fixtureDb.db.prepare("SELECT id FROM runner_wake_events WHERE event_key = ?").get(`${agent.handle}:dm:latest-failure`).id;
+    fixtureDb.db.exec('COMMIT');
+  } catch (error) {
+    fixtureDb.db.exec('ROLLBACK');
+    throw error;
+  }
+  const status = fixtureRunner.getRunnerStatus();
+  assert.equal(status.wake_event_outcomes.length, 100);
+  assert.equal(status.wake_event_outcomes[0].id, failureId);
+  assert.equal(status.wake_event_outcomes[0].status, 'failed');
+  assert.ok(status.wake_event_outcomes.every(event => ['completed', 'failed', 'blocked'].includes(event.status)));
+  assert.ok(status.wake_event_outcomes.every((event, index, events) => index === 0 || events[index - 1].id > event.id));
+  const pendingIds = fixtureDb.listRunnerWakeEvents({ status: 'pending', limit: 100 }).map(event => event.id);
+  assert.deepEqual(pendingIds, [...pendingIds].sort((left, right) => left - right));
+  assert.equal(pendingIds.length, 12);
+});
+
+for (const triggerType of ['coding_job', 'subagent']) {
+  test(`${triggerType} completion does not create per-agent or global cooldowns, unlike real runner turns`, async t => {
+    t.mock.method(global, 'fetch', async () => jsonActions([]));
+
+    const perAgent = withReviewFixture(t, `${triggerType}-agent-cooldown`);
+    const agent = perAgent.add(`${triggerType}-agent-cooldown`);
+    perAgent.db.db.prepare('UPDATE profiles SET cooldown_sec = 3600 WHERE id = ?').run(agent.id);
+    perAgent.db.setSetting('global_cooldown_sec', '0');
+    perAgent.db.addRunnerLog(agent.id, triggerType, 'background-1', 'background_done', 'ok', 'Background only');
+    const first = await perAgent.runner.runAgentTurn(agent.handle, 'dm', { target_id: `background-agent-${triggerType}` });
+    assert.equal(first.ok, true, first.reason || first.error);
+    perAgent.runner.resetForTest();
+    const realAgentCooldown = await perAgent.runner.runAgentTurn(agent.handle, 'dm', { target_id: `real-agent-${triggerType}` });
+    assert.equal(realAgentCooldown.reason, 'Agent cooldown active');
+
+    const globalFixture = withReviewFixture(t, `${triggerType}-global-cooldown`);
+    const backgroundAgent = globalFixture.add(`${triggerType}-global-background`);
+    const eligible = globalFixture.add(`${triggerType}-global-eligible`);
+    globalFixture.db.setSetting('global_cooldown_sec', '3600');
+    globalFixture.db.addRunnerLog(backgroundAgent.id, triggerType, 'background-2', 'background_done', 'ok', 'Background only');
+    const globalFirst = await globalFixture.runner.runAgentTurn(eligible.handle, 'dm', { target_id: `background-global-${triggerType}` });
+    assert.equal(globalFirst.ok, true, globalFirst.reason || globalFirst.error);
+    globalFixture.runner.resetForTest();
+    const realGlobalCooldown = await globalFixture.runner.runAgentTurn(backgroundAgent.handle, 'dm', { target_id: `real-global-${triggerType}` });
+    assert.equal(realGlobalCooldown.reason, 'Global cooldown active');
+  });
+}
+
+test('successful manual recovery releases a profile-backoff retry but retains genuine enqueue delays', async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add } = withReviewFixture(t, 'manual-backoff-recovery');
+  const agent = add('manual-backoff-recovery');
+  let providerCalls = 0;
+  t.mock.method(global, 'fetch', async () => {
+    providerCalls += 1;
+    if (providerCalls === 1) throw new Error('authentication required: not signed in');
+    return jsonActions([]);
+  });
+  const queued = fixtureRunner.enqueueWakeup(agent.handle, 'dm', { target_id: 'auth-failure' }, { delayMs: 0 });
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  const failed = await fixtureRunner.drainPendingWakeups();
+  assert.equal(failed.ok, false);
+  const persistedRetry = fixtureDb.getRunnerWakeupById(queued.event.id);
+  assert.equal(persistedRetry.status, 'pending');
+  assert.equal(persistedRetry.attempts, 1);
+  assert.equal(persistedRetry.ready_at, Date.parse(fixtureDb.getProfileByHandle(agent.handle, true).backoff_until));
+  assert.ok(persistedRetry.ready_at > Date.now() + 10 * 60_000);
+
+  const delayed = fixtureRunner.enqueueWakeup(agent.handle, 'dm', { target_id: 'intentional-delay' }, { delayMs: 3_600_000 });
+  const intentionalReadyAt = delayed.event.ready_at;
+  const recovered = await fixtureRunner.runAgentTurn(agent.handle, 'manual', { target_id: 'manual-recovery' }, { force: true });
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  assert.equal(fixtureDb.getProfileByHandle(agent.handle, true).backoff_until, null);
+  const drained = await fixtureRunner.drainPendingWakeups();
+  assert.equal(drained.ok, true, drained.reason || drained.error);
+  assert.equal(providerCalls, 3);
+  assert.equal(fixtureDb.getRunnerWakeupById(queued.event.id).status, 'completed');
+  assert.equal(fixtureDb.getRunnerWakeupById(queued.event.id).attempts, 1);
+  const intentional = fixtureDb.getRunnerWakeupById(delayed.event.id);
+  assert.equal(intentional.status, 'pending');
+  assert.equal(intentional.ready_at, intentionalReadyAt);
+});
