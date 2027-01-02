@@ -1,3 +1,4 @@
+const { stripVTControlCharacters } = require('node:util');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -15,6 +16,131 @@ function slugify(text) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 36) || 'task';
+}
+
+const PR_REPORT_PREFIX = 'AGENTHUB_PR:';
+
+function readPrReport({ stdout } = {}) {
+  const output = stripVTControlCharacters(String(stdout || '')).trim();
+  const line = output.split(/\r?\n/).findLast((text) => text.trimStart().startsWith(PR_REPORT_PREFIX));
+  if (!line) return { summary: output };
+  try {
+    const report = JSON.parse(line.trimStart().slice(PR_REPORT_PREFIX.length));
+    return report && typeof report === 'object' && !Array.isArray(report) ? report : {};
+  } catch {
+    return {};
+  }
+}
+
+// Local links keep their useful label. A remaining local path rejects the
+// whole item so ordinary words, Windows commands, and issue references survive.
+const LOCAL_LINK = /!?\[([^\]\n]+)\]\(\s*<?(?:[a-z]:[\\/]|\\\\|file:|~[\\/]|\/(?:home|tmp|private|var|mnt|opt|root|etc|usr)\/)(?:[^()\n]|\([^()\n]*\))*\)/i;
+const LOCAL_PATH = /\b[a-z]:[\\/]|\\\\\S|\bfile:\S|(?:^|[\s`"'(<:=])~[\\/]\S|(?:^|[\s`"'(<:=])\/(?:home|tmp|private|var|mnt|opt|root|etc|usr)\/\S/im;
+
+function normalizePrText(value, limit = 1200) {
+  if (typeof value !== 'string') return '';
+  let text = stripVTControlCharacters(value).replace(/\r\n?/g, '\n').trim();
+  // Discard a local link's target, not the useful repository-relative label.
+  // An only-partially-parsed link discards the entire item instead of leaking it.
+  const localLink = new RegExp(LOCAL_LINK.source, 'gi');
+  text = text.replace(localLink, '$1').trim();
+  if (!text || text.length > limit || LOCAL_PATH.test(text) || text.includes('\0')) return '';
+  return text;
+}
+
+function isBalancedPrMarkdown(text) {
+  let codeFence = null;
+  for (const line of text.split('\n')) {
+    const fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (codeFence) {
+      if (!fence || fence[2].trim()) continue;
+      if (fence[1][0] !== codeFence.marker || fence[1].length < codeFence.length) return false;
+      codeFence = null;
+      continue;
+    }
+    if (fence) {
+      codeFence = { marker: fence[1][0], length: fence[1].length };
+      continue;
+    }
+
+    const brackets = [];
+    let inInlineCode = false;
+    let codeTicks = 0;
+    let closedBracket = false;
+    for (let i = 0; i < line.length; i += 1) {
+      if (line[i] === '\\') { i += 1; continue; }
+      const char = line[i];
+      if (char === '`') {
+        const length = line.slice(i).match(/^`+/)[0].length;
+        if (!inInlineCode) { codeTicks = length; inInlineCode = true; }
+        else if (codeTicks === length) { inInlineCode = false; codeTicks = 0; }
+        i += length - 1;
+        continue;
+      }
+      if (inInlineCode) continue;
+      if (char === '(' && closedBracket) {
+        // Span parentheses inside links but keep an incomplete link invalid.
+        const close = closingParenthesis(line, i);
+        if (close < 0) return false;
+        i = close;
+        closedBracket = false;
+        continue;
+      }
+      closedBracket = false;
+      if (char === '[') brackets.push({ image: line[i - 1] === '!' });
+      if (char === ']') {
+        if (!brackets.length) return false;
+        brackets.pop();
+        closedBracket = true;
+      }
+    }
+    if (inInlineCode || brackets.length) return false;
+  }
+  return !codeFence;
+}
+
+function closingParenthesis(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    if (text[i] === '\\') { i += 1; continue; }
+    if (text[i] === '(') depth += 1;
+    if (text[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function prBullets(items, fallback) {
+  const output = [];
+  let length = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    const text = normalizePrText(item);
+    if (!text || !isBalancedPrMarkdown(text)) continue;
+    const [firstLine, ...continuationLines] = text.split('\n');
+    const rendered = [
+      `- ${firstLine}`,
+      ...continuationLines.map(line => line.trim() ? `  ${line}` : ''),
+    ].join('\n');
+    if (length + rendered.length > 5000) break;
+    output.push(rendered);
+    length += rendered.length + 1;
+  }
+  return output.join('\n') || `- ${fallback}`;
+}
+
+function buildPullRequestBody({ job, agentHandle, branchName, cliResult }) {
+  const report = readPrReport(cliResult);
+  const candidate = normalizePrText(report.summary);
+  const summary = isBalancedPrMarkdown(candidate) && candidate
+    ? candidate : normalizePrText(job.title) || 'No usable summary was returned by the agent.';
+  const sections = [
+    '## Summary', summary,
+    '## Changes', prBullets(report.changes, 'See the Files changed tab for details.'),
+    '## Verification', prBullets(report.verification, 'No verification results were reported.'),
+    job.issue_number ? `Closes #${job.issue_number}` : '',
+    '---',
+    `_Automated PR opened by **@${agentHandle}** via AgentHub (Job #${job.id}, branch \`${branchName}\`). Auto-merge is disabled — awaiting review._`,
+  ];
+  return sections.join('\n\n');
 }
 
 function buildBaseBranchName(agentHandle, job = {}) {
@@ -329,10 +455,10 @@ function trustedIssueText(issue, comments) {
   });
 }
 
-function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
+function checkDuplicateOpenPr(repo, issueNumber, repoPath, execGh = runGhSync) {
   if (!issueNumber || !repo) return null;
   try {
-    const raw = runGhSync(
+    const raw = execGh(
       ['pr', 'list', '--repo', repo, '--state', 'open', '--json', 'number,title,headRefName,url'],
       repoPath,
       15000
@@ -350,7 +476,7 @@ function checkDuplicateOpenPr(repo, issueNumber, repoPath) {
   }
 }
 
-function createCheckedJob({ project_id, agent_handle, issue_number = null, title, instructions = '', requested_by = 'valarie' }) {
+function createCheckedJob({ project_id, agent_handle, issue_number = null, title, instructions = '', requested_by = 'valarie' }, options = {}) {
   const project = db.getProjectById(Number(project_id));
   if (!project) throw new Error(`Project #${project_id} not found.`);
   if (!project.allow_agent_coding) {
@@ -375,7 +501,7 @@ function createCheckedJob({ project_id, agent_handle, issue_number = null, title
     throw new Error(`A coding job (#${dupActive.id}) is already ${dupActive.status} for ${project.name}${cleanIssue ? ` issue #${cleanIssue}` : ''}.`);
   }
 
-  const dupPr = checkDuplicateOpenPr(repo, cleanIssue, cleanPath);
+  const dupPr = checkDuplicateOpenPr(repo, cleanIssue, cleanPath, options.runGhSync);
   if (dupPr) {
     throw new Error(`An open PR already exists for issue #${cleanIssue}: ${dupPr.url}`);
   }
@@ -415,7 +541,7 @@ async function runLocalCodingCheck(data, verify) {
   return db.getCodingJobById(job.id);
 }
 
-async function executeJob(job, { localOnly = false, verify } = {}) {
+async function executeJob(job, { localOnly = false, verify, dependencies = {} } = {}) {
   const project = db.getProjectById(job.project_id);
   const agent = db.getProfileByHandle(job.agent_handle, true);
   const repoPath = github.stripQuotes(project.local_path);
@@ -465,7 +591,7 @@ async function executeJob(job, { localOnly = false, verify } = {}) {
     let issueContext = '';
     if (job.issue_number) {
       try {
-        const read = (route) => JSON.parse(runGhSync(['api', `repos/${repo}/issues/${job.issue_number}${route}`], repoPath, 15000));
+        const read = (route) => JSON.parse((dependencies.runGhSync || runGhSync)(['api', `repos/${repo}/issues/${job.issue_number}${route}`], repoPath, 15000));
         issueContext = trustedIssueText(read(''), read('/comments?per_page=100'));
       } catch {}
     }
@@ -495,13 +621,13 @@ async function executeJob(job, { localOnly = false, verify } = {}) {
       localOnly
         ? '4. This is a local check. Do not commit, switch branches, touch main, push, send messages or open/merge PRs. AgentHub will make a local commit only.'
         : '4. Do not switch branches, touch main, push, merge or enable auto-merge. AgentHub will commit, push, and open a PR for Valarie to review.',
-      `5. When finished, output a concise 2-4 sentence summary of what you changed and tested.`,
+      `5. When finished, output one line starting with ${PR_REPORT_PREFIX} followed by a JSON object. Use "summary" (2-4 sentences about the issue and implementation), "changes" (an array of short description strings), and "verification" (an array of short strings, each naming a check and its result, including failures or checks not run). Use repository-relative filenames only. Do not use headings, local links or paths, logs, recovery worktree details, or issue-closing lines in the JSON values.`,
     ]
       .filter(Boolean)
       .join('\n');
 
-    const cliRes = await runCodingCli(agent, codingPrompt, worktreePath);
-    const summaryText = (cliRes.stdout || 'Completed changes.').slice(-1200);
+    const cliRes = await (dependencies.runCodingCli || runCodingCli)(agent, codingPrompt, worktreePath);
+    const summaryText = (cliRes.stdout || cliRes.stderr || '').trim() || 'The CLI returned no summary.';
     if (localOnly && verify) await verify({ worktreePath, baseRef, branchName, summaryText });
 
     // Stage & commit any uncommitted changes left by the agent
@@ -541,18 +667,8 @@ async function executeJob(job, { localOnly = false, verify } = {}) {
     runGit(['push', '-u', 'origin', branchName], worktreePath, 60000);
     branchPushed = true;
 
-    const prBody = [
-      `## Summary`,
-      summaryText,
-      ``,
-      job.issue_number ? `Closes #${job.issue_number}` : '',
-      `---`,
-      `_Automated PR opened by **@${agent.handle}** via AgentHub (Job #${job.id}, branch \`${branchName}\`). Auto-merge is disabled — awaiting review._`,
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const prUrl = runGhSync(
+    const prBody = buildPullRequestBody({ job, agentHandle: agent.handle, branchName, cliResult: cliRes });
+    const prUrl = (dependencies.runGhSync || runGhSync)(
       ['pr', 'create', '--repo', repo, '--base', baseBranch, '--head', branchName, '--title', job.title, '--body', prBody],
       worktreePath,
       30000
@@ -635,14 +751,14 @@ function failInterruptedJobs() {
   }
 }
 
-async function processQueue() {
+async function processQueue(dependencies = {}) {
   if (isRunningJob) return;
   isRunningJob = true;
   try {
     while (true) {
       const next = db.listCodingJobs(50).reverse().find((j) => j.status === 'queued');
       if (!next) break;
-      await executeJob(next);
+      await executeJob(next, { dependencies });
     }
   } finally {
     isRunningJob = false;
@@ -651,12 +767,14 @@ async function processQueue() {
 
 module.exports = {
   enqueueCodingJob,
+  createCheckedJob,
   runLocalCodingCheck,
   failInterruptedJobs,
   trustedIssueText,
   processQueue,
   slugify,
   buildCodexExecArgs,
+  buildPullRequestBody,
   buildBaseBranchName,
   parseLsRemoteHeads,
   listExistingBranches,
