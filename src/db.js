@@ -151,6 +151,8 @@ function initSchema() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_key TEXT NOT NULL UNIQUE,
       agent_handle TEXT NOT NULL,
+      agent_id INTEGER,
+      event_identity TEXT NOT NULL DEFAULT '',
       trigger_type TEXT NOT NULL,
       context_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed', 'blocked')),
@@ -182,6 +184,59 @@ function initSchema() {
   try { db.exec("ALTER TABLE profiles ADD COLUMN backoff_until TEXT"); } catch {}
   try { db.exec("ALTER TABLE profiles ADD COLUMN last_world_hash TEXT NOT NULL DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN backoff_base_ready_at INTEGER"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN agent_id INTEGER"); } catch {}
+  try { db.exec("ALTER TABLE runner_wake_events ADD COLUMN event_identity TEXT NOT NULL DEFAULT ''"); } catch {}
+  migrateRunnerWakeIdentities();
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_runner_wake_agent_identity
+      ON runner_wake_events(agent_id, event_identity)
+      WHERE agent_id IS NOT NULL AND event_identity <> '';
+    CREATE INDEX IF NOT EXISTS idx_runner_wake_agent_id
+      ON runner_wake_events(agent_id, status, id);
+  `);
+}
+
+// Handles can change before an upgrade, so never infer old receipt ownership
+// from the profile currently occupying the handle. A persisted DM recipient
+// is immutable evidence. Other rows stay pending but quarantined rather than
+// risking delivery to a different agent. Conflicting historical ownership is
+// also quarantined so adding the dedup index cannot fail on legacy rows.
+function migrateRunnerWakeIdentities() {
+  const rows = db.prepare(`SELECT id, event_key, agent_handle, agent_id, event_identity, trigger_type, context_json
+    FROM runner_wake_events ORDER BY id ASC`).all();
+  if (!rows.length) return;
+  const dmRecipient = db.prepare('SELECT recipient_id FROM dms WHERE id = ?');
+  const update = db.prepare('UPDATE runner_wake_events SET event_identity = ?, agent_id = ? WHERE id = ?');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const ownership = new Map();
+    for (const row of rows) {
+      const prefix = `${row.agent_handle}:`;
+      const identity = row.event_identity || (row.event_key.startsWith(prefix) ? row.event_key.slice(prefix.length) : '');
+      let agentId = row.agent_id === null || row.agent_id === undefined ? null : Number(row.agent_id);
+      if (!agentId && identity && row.trigger_type === 'dm') {
+        try {
+          const context = JSON.parse(row.context_json);
+          const dmId = Number(context.dm_id);
+          if (Number.isInteger(dmId) && dmId > 0) agentId = dmRecipient.get(dmId)?.recipient_id || null;
+        } catch { /* Unreadable legacy context cannot identify a recipient. */ }
+      }
+      update.run(identity, agentId, row.id);
+      if (agentId && identity) {
+        const key = `${agentId}:${identity}`;
+        const owners = ownership.get(key) || [];
+        owners.push(row.id);
+        ownership.set(key, owners);
+      }
+    }
+    for (const ids of ownership.values()) {
+      if (ids.length > 1) for (const id of ids) db.prepare('UPDATE runner_wake_events SET agent_id = NULL WHERE id = ?').run(id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function nowIso() {
@@ -1321,14 +1376,26 @@ function enqueueRunnerWakeup({ agentHandle, eventKey, triggerType, context = {},
   const identity = String(eventKey || '').trim();
   if (!handle || !identity || !String(triggerType || '').trim()) throw new Error('A wake event needs an agent, identity, and trigger type.');
   const now = nowIso();
-  const fullKey = `${handle}:${identity}`;
+  const agent = db.prepare('SELECT id FROM profiles WHERE handle = ?').get(handle);
+  const agentId = agent?.id || null;
+  const byIdentity = agentId
+    ? db.prepare('SELECT * FROM runner_wake_events WHERE agent_id = ? AND event_identity = ?')
+    : null;
+  const existing = agentId ? byIdentity.get(agentId, identity) : db.prepare('SELECT * FROM runner_wake_events WHERE event_key = ?').get(`${handle}:${identity}`);
+  if (existing) return { inserted: false, event: runnerWakeEventView(existing) };
+
+  // Keep the historical key spelling when available. If a recycled handle
+  // already owns that global key, retain it and use a separate immutable key
+  // rather than letting the second profile deduplicate against the first.
+  let fullKey = `${handle}:${identity}`;
+  if (db.prepare('SELECT id FROM runner_wake_events WHERE event_key = ?').get(fullKey)) fullKey = `profile:${agentId}:${identity}`;
   const result = db.prepare(`
     INSERT INTO runner_wake_events (
-      event_key, agent_handle, trigger_type, context_json, ready_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(event_key) DO NOTHING
-  `).run(fullKey, handle, String(triggerType), JSON.stringify(context || {}), Math.max(0, Number(readyAt) || 0), now, now);
-  const event = db.prepare('SELECT * FROM runner_wake_events WHERE event_key = ?').get(fullKey);
+      event_key, agent_handle, agent_id, event_identity, trigger_type, context_json, ready_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT DO NOTHING
+  `).run(fullKey, handle, agentId, identity, String(triggerType), JSON.stringify(context || {}), Math.max(0, Number(readyAt) || 0), now, now);
+  const event = agentId ? byIdentity.get(agentId, identity) : db.prepare('SELECT * FROM runner_wake_events WHERE event_key = ?').get(fullKey);
   return { inserted: result.changes === 1, event: runnerWakeEventView(event) };
 }
 
@@ -1351,8 +1418,8 @@ function listRunnerWakeEvents({ status = null, limit = 1000, afterId = 0, autoRu
   }
   let join = '';
   if (autoRunnableOnly) {
-    join = 'JOIN profiles p ON p.handle = e.agent_handle';
-    where.push("p.kind = 'ai' AND p.auto_enabled = 1 AND p.provider NOT IN ('desktop_mcp', 'human')");
+    join = 'JOIN profiles p ON p.id = e.agent_id';
+    where.push("e.agent_id IS NOT NULL AND p.kind = 'ai' AND p.auto_enabled = 1 AND p.provider NOT IN ('desktop_mcp', 'human')");
   }
   const rows = db.prepare(`SELECT ${autoRunnableOnly ? 'e.*' : '*'} FROM runner_wake_events ${autoRunnableOnly ? 'e' : ''}
     ${join} WHERE ${where.join(' AND ')} ORDER BY ${autoRunnableOnly ? 'e.' : ''}id ASC LIMIT ?`).all(...params, safeLimit);
@@ -1366,15 +1433,17 @@ function listRunnerWakeOutcomes({ limit = 100 } = {}) {
   return rows.map(runnerWakeEventView);
 }
 
-function claimRunnerWakeup(id, leaseToken, { agentHandle = '', nowAt = Date.now() } = {}) {
+function claimRunnerWakeup(id, leaseToken, { agentHandle = '', agentId = null, nowAt = Date.now() } = {}) {
   const now = nowIso();
+  const normalizedAgentId = agentId === null || agentId === undefined ? null : Number(agentId);
   const result = db.prepare(`
     UPDATE runner_wake_events
     SET status = 'running', lease_token = ?, started_at = ?, updated_at = ?
     WHERE id = ? AND status = 'pending' AND (? = '' OR agent_handle = ?)
-  `).run(String(leaseToken), now, now, Number(id), agentHandle, agentHandle);
+      AND (? IS NULL OR agent_id = ?)
+  `).run(String(leaseToken), now, now, Number(id), agentHandle, agentHandle, normalizedAgentId, normalizedAgentId);
   const selected = result.changes === 1 ? getRunnerWakeupById(id) : null;
-  if (selected && !agentHandle && Number(selected.ready_at) > Number(nowAt)) {
+  if (selected && !agentHandle && normalizedAgentId === null && Number(selected.ready_at) > Number(nowAt)) {
     db.prepare(`UPDATE runner_wake_events SET status = 'pending', lease_token = NULL,
       started_at = NULL, updated_at = ? WHERE id = ? AND lease_token = ?`).run(nowIso(), id, String(leaseToken));
     return null;
@@ -1416,12 +1485,16 @@ function settleRunnerWakeup(id, leaseToken, {
   return result.changes === 1 ? getRunnerWakeupById(id) : null;
 }
 
-function releaseRunnerBackoffWakeups(agentHandle, nowAt = Date.now()) {
+function releaseRunnerBackoffWakeups(agentHandle, nowAt = Date.now(), agentId = null) {
+  const ownerId = agentId === null || agentId === undefined
+    ? db.prepare('SELECT id FROM profiles WHERE handle = ?').get(normalizeHandle(agentHandle))?.id
+    : Number(agentId);
+  if (!ownerId) return 0;
   const result = db.prepare(`
     UPDATE runner_wake_events
     SET ready_at = MAX(?, backoff_base_ready_at), backoff_base_ready_at = NULL, updated_at = ?
-    WHERE agent_handle = ? AND status = 'pending' AND backoff_base_ready_at IS NOT NULL
-  `).run(Math.max(0, Number(nowAt) || Date.now()), nowIso(), normalizeHandle(agentHandle));
+    WHERE agent_id = ? AND status = 'pending' AND backoff_base_ready_at IS NOT NULL
+  `).run(Math.max(0, Number(nowAt) || Date.now()), nowIso(), ownerId);
   return result.changes;
 }
 

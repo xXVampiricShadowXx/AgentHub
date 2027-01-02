@@ -52,8 +52,8 @@ function fixture(t, agentHandles = ['queue-agent']) {
   });
   const { db, runner } = open();
   const reopen = () => {
-    runner.stop();
-    db.db.close();
+    resources.runner.stop();
+    resources.db.db.close();
     resources = null;
     return open();
   };
@@ -610,4 +610,224 @@ test('successful manual recovery releases a profile-backoff retry but retains ge
   const intentional = fixtureDb.getRunnerWakeupById(delayed.event.id);
   assert.equal(intentional.status, 'pending');
   assert.equal(intentional.ready_at, intentionalReadyAt);
+});
+
+test('post-action snapshot completion after stop cannot commit schedule, success, cooldown, or recovery state', async t => {
+  const { db: fixtureDb, runner: fixtureRunner, add, dir } = withReviewFixture(t, 'post-turn-stop');
+  const agent = add('post-turn-stop');
+  const projectDir = path.join(dir, 'static-project');
+  fs.mkdirSync(projectDir);
+  fixtureDb.createProject({
+    name: 'Static project', github_url: 'acme/static-project', local_path: projectDir, allow_agent_coding: 1,
+  });
+  const github = require('../src/github');
+  let activityCalls = 0;
+  let releasePostSnapshot;
+  github.getRepoActivity = async () => {
+    activityCalls += 1;
+    if (activityCalls === 2) {
+      await new Promise(resolve => { releasePostSnapshot = resolve; });
+    }
+    return { issues: [], prs: [], digest: `activity-${activityCalls}` };
+  };
+  let providerCalls = 0;
+  t.mock.method(global, 'fetch', async () => {
+    providerCalls += 1;
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ actions: [], next_check_in_minutes: 5 }) } }] }) };
+  });
+
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  const stoppedHeartbeat = fixtureRunner.runHeartbeatTick();
+  assert.equal(await eventually(() => activityCalls === 2 && typeof releasePostSnapshot === 'function'), true);
+  assert.equal(providerCalls, 1);
+  fixtureRunner.stop();
+  const logsBeforeRelease = fixtureDb.listRunnerLogs(20).length;
+  releasePostSnapshot();
+  assert.deepEqual(await stoppedHeartbeat, { skipped: true, reason: 'Runner stopped during turn' });
+  const stoppedProfile = fixtureDb.getProfileByHandle(agent.handle, true);
+  assert.equal(stoppedProfile.next_checkin_at, null);
+  assert.equal(stoppedProfile.backoff_until, null);
+  assert.equal(stoppedProfile.last_world_hash, '');
+  assert.equal(fixtureDb.listRunnerLogs(20).length, logsBeforeRelease);
+
+  // A deliberate restart must not inherit the stopped turn's cooldown or hash:
+  // the unchanged incoming world gets a fresh turn immediately.
+  fixtureRunner.startHeartbeat({ drainImmediately: false });
+  const recovered = await fixtureRunner.runHeartbeatTick();
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  assert.equal(providerCalls, 2);
+  assert.equal(activityCalls, 4);
+  assert.equal(fixtureDb.listRunnerLogsForProfile(agent.id, 1)[0].trigger_type, 'world_event');
+  assert.ok(fixtureDb.getProfileByHandle(agent.handle, true).next_checkin_at);
+});
+
+test('real pending DMs follow an immutable recipient through rename, restart, and recovery', async t => {
+  let current = fixture(t, []);
+  const reopenFixture = current.reopen;
+  const original = current.db.createProfile({
+    handle: 'original-recipient', display_name: 'Original', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/original', auto_enabled: 1,
+  });
+  current.db.db.prepare('UPDATE profiles SET cooldown_sec = 0 WHERE id = ?').run(original.id);
+  const human = current.db.createProfile({ handle: 'rename-human', kind: 'human', display_name: 'Human' });
+  const dm = current.db.createDm(human.id, original.handle, 'Only the original recipient may execute this DM.');
+  const pending = current.runner.scheduleOnDm(dm);
+  const delayed = current.runner.enqueueWakeup(original.handle, 'manual_trigger', { target_id: 'genuine-delay' }, { delayMs: 3_600_000 });
+  const originalEventKey = pending.event.event_key;
+  t.mock.method(global, 'fetch', async (url, init) => {
+    const payload = JSON.parse(init.body);
+    calls.push({ url: String(url), payload });
+    if (calls.length === 1) throw Error('Not logged in. Please run /login');
+    return jsonActions([]);
+  });
+  const calls = [];
+  current.runner.startHeartbeat({ drainImmediately: false });
+  assert.equal((await current.runner.drainPendingWakeups()).ok, false);
+  const failed = current.db.getRunnerWakeupById(pending.event.id);
+  assert.equal(failed.status, 'pending');
+  assert.equal(failed.attempts, 1);
+  assert.ok(failed.backoff_base_ready_at < failed.ready_at);
+  assert.match(failed.last_error, /Not logged in/);
+  const delayedReadyAt = current.db.getRunnerWakeupById(delayed.event.id).ready_at;
+
+  const renamed = current.db.updateProfile(original.handle, { handle: 'renamed-recipient' });
+  const replacement = current.db.createProfile({
+    handle: original.handle, display_name: 'Replacement', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/replacement', auto_enabled: 1,
+  });
+  current.db.db.prepare('UPDATE profiles SET cooldown_sec = 0 WHERE id = ?').run(replacement.id);
+  const duplicate = current.runner.scheduleOnDm({ ...dm, recipient: renamed });
+  assert.equal(duplicate.inserted, false);
+  assert.equal(duplicate.event.id, pending.event.id);
+  assert.throws(() => current.db.updateProfile(replacement.handle, { handle: renamed.handle }), /already taken/);
+
+  current = current.reopen();
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const recovered = await current.runner.runAgentTurn(renamed.handle, 'manual_trigger', { target_id: 'manual-recovery' }, { force: true });
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  const delivered = await current.runner.drainPendingWakeups();
+  assert.equal(delivered.ok, true, delivered.reason || delivered.error);
+  assert.equal(calls.length, 3);
+  assert.match(calls[2].url, /\/original/);
+  assert.ok(calls[2].payload.messages.some(message => message.content.includes(dm.content)));
+  assert.equal(calls[2].payload.messages.some(message => message.content.includes(dm.content) && /renamed-recipient/.test(message.content)), true);
+  const completed = current.db.getRunnerWakeupById(pending.event.id);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.attempts, 1);
+  assert.equal(completed.agent_id, original.id);
+  assert.equal(completed.event_key, originalEventKey);
+  assert.equal(completed.event_identity, `dm:${dm.id}`);
+  assert.equal(completed.last_error, '');
+  assert.equal(completed.lease_token, null);
+  const stillDelayed = current.db.getRunnerWakeupById(delayed.event.id);
+  assert.equal(stillDelayed.status, 'pending');
+  assert.equal(stillDelayed.ready_at, delayedReadyAt);
+  assert.equal(stillDelayed.agent_id, original.id);
+  assert.equal(current.runner.getPendingWakeups().find(event => event.id === delayed.event.id).handle, renamed.handle);
+  assert.equal(current.runner.stop().pending, 1);
+  current = { ...current, ...reopenFixture() };
+  assert.equal(current.db.getRunnerWakeupById(pending.event.id).agent_id, original.id);
+  assert.equal(current.db.getRunnerWakeupById(pending.event.id).attempts, 1);
+  assert.equal(current.db.getRunnerWakeupById(delayed.event.id).ready_at, delayedReadyAt);
+  current.runner.startHeartbeat({ drainImmediately: false });
+  assert.equal(current.runner.scheduleOnDm({ ...dm, recipient: renamed }).inserted, false);
+  assert.equal(current.db.listRunnerWakeEvents().filter(event => event.event_identity === `dm:${dm.id}` && event.agent_id === original.id).length, 1);
+
+  const ownDm = current.db.createDm(human.id, replacement.handle, 'The replacement has its own independent DM.');
+  const ownReceipt = current.runner.scheduleOnDm(ownDm);
+  const replacementResult = await current.runner.drainPendingWakeups();
+  assert.equal(replacementResult.ok, true, replacementResult.reason || replacementResult.error);
+  const ownEvent = current.db.getRunnerWakeupById(ownReceipt.event.id);
+  assert.equal(ownEvent.status, 'completed');
+  assert.equal(ownEvent.agent_id, replacement.id);
+  assert.equal(calls.length, 4);
+  assert.match(calls[3].url, /\/replacement/);
+  assert.ok(calls[3].payload.messages.some(message => message.content.includes(ownDm.content)));
+  assert.ok(calls[3].payload.messages.every(message => !message.content.includes(dm.content)));
+  assert.equal(current.db.getRunnerWakeupById(pending.event.id).attempts, 1);
+});
+
+test('legacy receipt migration recovers DM identity conservatively despite pre-upgrade handle reuse', async t => {
+  let current = fixture(t, []);
+  const original = current.db.createProfile({
+    handle: 'legacy-original', display_name: 'Legacy original', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/legacy-original', auto_enabled: 1,
+  });
+  const replacement = current.db.createProfile({
+    handle: 'legacy-replacement-temp', display_name: 'Legacy replacement', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/legacy-replacement', auto_enabled: 1,
+  });
+  const human = current.db.createProfile({ handle: 'legacy-human', kind: 'human', display_name: 'Human' });
+  current.db.db.prepare('UPDATE profiles SET cooldown_sec = 0 WHERE id IN (?, ?)').run(original.id, replacement.id);
+  const dm = current.db.createDm(human.id, original.handle, 'Legacy secret intended for the original profile only.');
+  const timestamp = new Date().toISOString();
+  const insertLegacy = current.db.db.prepare(`
+    INSERT INTO runner_wake_events (
+      event_key, agent_handle, trigger_type, context_json, ready_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 0, ?, ?)
+  `);
+  const legacyId = Number(insertLegacy.run(
+    `${original.handle}:dm:${dm.id}`, original.handle, 'dm',
+    JSON.stringify({ type: 'direct_message', target_id: dm.id, dm_id: dm.id, sender_id: human.id, from: human.handle, content: dm.content }),
+    timestamp, timestamp,
+  ).lastInsertRowid);
+  const ambiguousId = Number(insertLegacy.run(
+    `${original.handle}:dm:missing-attribution`, original.handle, 'dm',
+    JSON.stringify({ type: 'direct_message', target_id: 'missing-attribution', content: 'Owner cannot be proven.' }),
+    timestamp, timestamp,
+  ).lastInsertRowid);
+  // Simulate a pre-upgrade rename followed by a different profile taking the
+  // freed handle. Reopening then runs schema migration on these old rows.
+  current.db.db.exec('BEGIN');
+  current.db.db.prepare('UPDATE profiles SET handle = ? WHERE id = ?').run('legacy-renamed', original.id);
+  current.db.db.prepare('UPDATE profiles SET handle = ? WHERE id = ?').run(original.handle, replacement.id);
+  current.db.db.exec('COMMIT');
+  current = current.reopen();
+
+  current.runner.startHeartbeat({ drainImmediately: false });
+  t.mock.method(global, 'fetch', async (url, init) => {
+    calls.push({ url: String(url), payload: JSON.parse(init.body) });
+    return jsonActions([]);
+  });
+  const calls = [];
+  const result = await current.runner.drainPendingWakeups();
+  assert.equal(result.ok, true, result.reason || result.error);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/legacy-original/);
+  assert.ok(calls[0].payload.messages.some(message => message.content.includes(dm.content)));
+  const migrated = current.db.getRunnerWakeupById(legacyId);
+  assert.equal(migrated.status, 'completed');
+  assert.equal(migrated.agent_id, original.id);
+  assert.equal(migrated.agent_handle, 'legacy-original');
+  assert.equal(migrated.event_key, `legacy-original:dm:${dm.id}`);
+  assert.equal(migrated.event_identity, `dm:${dm.id}`);
+  const ambiguous = current.db.getRunnerWakeupById(ambiguousId);
+  assert.equal(ambiguous.status, 'pending');
+  assert.equal(ambiguous.agent_id, null);
+  assert.equal(ambiguous.attempts, 0);
+  assert.equal(ambiguous.lease_token, null);
+
+  // The same serialized legacy handle key may now name a different profile.
+  // Per-profile identity must not return or overwrite the original receipt.
+  const collision = current.db.enqueueRunnerWakeup({
+    agentHandle: original.handle,
+    eventKey: `dm:${dm.id}`,
+    triggerType: 'dm',
+    context: { type: 'direct_message', target_id: dm.id, dm_id: dm.id, sender_id: human.id, content: 'Explicit independent replacement request.' },
+    readyAt: 0,
+  });
+  assert.equal(collision.inserted, true);
+  assert.equal(collision.event.agent_id, replacement.id);
+  assert.notEqual(collision.event.id, migrated.id);
+  assert.notEqual(collision.event.event_key, migrated.event_key);
+  const replacementResult = await current.runner.drainPendingWakeups();
+  assert.equal(replacementResult.ok, true, replacementResult.reason || replacementResult.error);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].url, /\/legacy-replacement/);
+  assert.equal(current.db.getRunnerWakeupById(collision.event.id).status, 'completed');
+  const stillAmbiguous = current.db.getRunnerWakeupById(ambiguousId);
+  assert.equal(stillAmbiguous.status, 'pending');
+  assert.equal(stillAmbiguous.attempts, 0);
+  assert.equal((await current.runner.drainPendingWakeups()).reason, 'No eligible wake events');
+  assert.equal(calls.length, 2);
 });

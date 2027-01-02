@@ -557,13 +557,14 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
     }
 
     const postSnap = computeWorldSnapshot(agent, await computeSharedWorldSnapshot({ includeGitSnapshots: false }));
+    if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     const nextCheckinAt = next_check_in_minutes ? new Date(Date.now() + next_check_in_minutes * 60000).toISOString() : null;
     const updatedProf = db.updateProfileSchedule(agent.id, {
       next_checkin_at: nextCheckinAt,
       backoff_until: null,
       last_world_hash: postSnap.hash,
     });
-    if (force && agent.backoff_until) db.releaseRunnerBackoffWakeups(agent.handle);
+    if (force && agent.backoff_until) db.releaseRunnerBackoffWakeups(agent.handle, Date.now(), agent.id);
     events.broadcast('profile_changed', updatedProf);
 
     lastRunByProfile.set(agent.id, Date.now());
@@ -798,10 +799,10 @@ function readWakeCandidates({ findEligible = false } = {}) {
     hasPending = true;
     for (const event of page) {
       afterId = event.id;
-      let agent = eligibility.agents.get(event.agent_handle);
+      let agent = eligibility.agents.get(event.agent_id);
       if (agent === undefined) {
-        agent = db.getProfileByHandle(event.agent_handle, true);
-        eligibility.agents.set(event.agent_handle, agent);
+        agent = db.getProfileById(event.agent_id, true);
+        eligibility.agents.set(event.agent_id, agent);
       }
       if (!isAutoRunnableAgent(agent)) continue;
       const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now, eligibility));
@@ -820,7 +821,7 @@ function readWakeCandidates({ findEligible = false } = {}) {
 function getPendingWakeups() {
   return db.listRunnerWakeEvents({ status: 'pending' }).map(event => ({
     ...event,
-    handle: event.agent_handle,
+    handle: (event.agent_id && db.getProfileById(event.agent_id)?.handle) || event.agent_handle,
     trigger_count: 1,
     triggers: [event.trigger_type],
   }));
@@ -879,7 +880,8 @@ async function drainPendingWakeups() {
   const now = Date.now();
   const pending = candidate ? [candidate] : [];
   for (const event of pending) {
-    const agent = db.getProfileByHandle(event.agent_handle, true);
+    const agent = db.getProfileById(event.agent_id, true);
+    if (!agent) continue;
     const dueAt = Math.max(event.ready_at, nextEligibleAt(agent, now));
     if (dueAt > now) {
       earliest = Math.min(earliest, dueAt);
@@ -888,7 +890,7 @@ async function drainPendingWakeups() {
 
     const leaseToken = crypto.randomUUID();
     isDraining = true;
-    const claimed = db.claimRunnerWakeup(event.id, leaseToken, { agentHandle: event.agent_handle });
+    const claimed = db.claimRunnerWakeup(event.id, leaseToken, { agentId: agent.id });
     if (!claimed) {
       isDraining = false;
       continue;
@@ -896,7 +898,7 @@ async function drainPendingWakeups() {
     const epoch = stopEpoch;
     let result;
     try {
-      result = await runAgentTurn(claimed.agent_handle, claimed.trigger_type, claimed.context);
+      result = await runAgentTurn(agent.handle, claimed.trigger_type, claimed.context);
       if (started && epoch === stopEpoch) {
         if (result?.ok) {
           db.settleRunnerWakeup(claimed.id, leaseToken, {
@@ -914,7 +916,7 @@ async function drainPendingWakeups() {
             parseRetryTime(result?.next_eligible_at),
             parseRetryTime(result?.reason)
           );
-          const profileBackoffAt = parseRetryTime(db.getProfileByHandle(claimed.agent_handle, true)?.backoff_until);
+          const profileBackoffAt = parseRetryTime(db.getProfileById(claimed.agent_id, true)?.backoff_until);
           const retryAt = Math.max(retryBaseAt, profileBackoffAt);
           const settledAt = Date.now();
           const pendingRetry = !failed || attempts < maxWakeupAttempts;
