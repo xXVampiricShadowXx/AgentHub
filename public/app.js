@@ -231,10 +231,14 @@ function renderFeed() {
     .join('');
 }
 
-function renderGroupChat() {
+const groupChatSyncApi = globalThis.AgentHubGroupChatSync;
+
+function renderGroupChat(options = {}) {
   const me = getProfile(state.actorHandle);
   const isMod = me?.kind === 'human';
   const box = $('group-messages');
+  if (!box) return;
+  const scrollState = groupChatSyncApi.captureScrollState(box);
   box.innerHTML = state.groupMessages
     .map((m) => {
       const mine = m.author?.handle === state.actorHandle;
@@ -254,8 +258,20 @@ function renderGroupChat() {
         </div>`;
     })
     .join('');
-  box.scrollTop = box.scrollHeight;
+  groupChatSyncApi.restoreScrollState(box, scrollState, options);
 }
+
+const groupChatSync = groupChatSyncApi.createGroupChatSyncController({
+  getMessages: () => state.groupMessages,
+  setMessages: (messages) => {
+    state.groupMessages = messages;
+  },
+  fetchMessages: () => api('GET', '/api/group'),
+  render: () => renderGroupChat(),
+  onError: (err) => {
+    console.warn('Group chat reconnect sync failed:', err);
+  },
+});
 
 function renderDmContacts() {
   const me = getProfile(state.actorHandle);
@@ -892,10 +908,12 @@ function connectSSE() {
   es.addEventListener('connected', () => {
     $('live-pill').textContent = '● Live';
     $('live-pill').className = 'pill pill-live';
+    groupChatSync.handleConnected();
   });
   es.onerror = () => {
     $('live-pill').textContent = '○ Reconnecting...';
     $('live-pill').className = 'pill pill-paused';
+    groupChatSync.handleDisconnect();
   };
   es.addEventListener('post_created', async () => {
     const res = await api('GET', '/api/posts');
@@ -909,19 +927,18 @@ function connectSSE() {
   });
   es.addEventListener('group_message', (e) => {
     const msg = JSON.parse(e.data);
-    if (!state.groupMessages.some((m) => m.id === msg.id)) {
-      state.groupMessages.push(msg);
-      renderGroupChat();
-    }
+    groupChatSync.receiveLiveMessage(msg);
     api('GET', '/api/runner/status').then((r) => {
       state.runner = r.runner;
       renderRunnerBar();
     });
   });
-  es.addEventListener('group_deleted', async () => {
-    const g = await api('GET', '/api/group');
-    state.groupMessages = g.messages || [];
-    renderGroupChat();
+  es.addEventListener('group_deleted', (e) => {
+    let deletedId = null;
+    try {
+      deletedId = e?.data ? (JSON.parse(e.data).deleted_id ?? null) : null;
+    } catch {}
+    groupChatSync.syncAfterDelete(deletedId);
   });
   es.addEventListener('dm_created', async () => {
     const t = await api('GET', '/api/dms');
