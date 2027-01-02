@@ -4,16 +4,18 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { execFileSync } = childProcess;
 
 const coder = require('../src/coder');
 
-function git(args, cwd) {
+function git(args, cwd, options = {}) {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
+    ...options,
   }).trim();
 }
 
@@ -595,27 +597,145 @@ function createCodingFixture(t) {
   fs.cpSync(path.join(__dirname, '..', 'src'), path.join(root, 'src'), { recursive: true });
   fs.mkdirSync(repoPath, { recursive: true });
   const db = require(path.join(root, 'src', 'db'));
+  let preserveFixture = false;
+  let diagnosing = false;
+  let traceNumber = 0;
+  const inheritedGitEnvironment = Object.fromEntries(
+    Object.keys(process.env)
+      .filter(name => name.startsWith('GIT_'))
+      .map(name => [name, 'present'])
+  );
+  const fixtureEnvironment = () => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+    return { ...env, GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0' };
+  };
+
   t.after(() => {
     db.db.close();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (!preserveFixture) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
-  git(['init', '-b', 'main'], repoPath);
-  git(['config', 'user.email', 'test@example.com'], repoPath);
-  git(['config', 'user.name', 'AgentHub Test'], repoPath);
-  git(['config', 'commit.gpgsign', 'false'], repoPath);
-  fs.writeFileSync(path.join(repoPath, 'README.md'), '# Temporary fixture\n');
-  git(['add', 'README.md'], repoPath);
-  git(['commit', '-m', 'Initial commit'], repoPath);
-  git(['init', '--bare', '--initial-branch=main', originPath]);
-  git(['remote', 'add', 'origin', originUrl], repoPath);
-  git(['push', '--set-upstream', 'origin', 'main'], repoPath);
-  assert.equal(git(['remote', 'get-url', 'origin'], repoPath), originUrl);
-  assert.match(
-    git(['ls-remote', '--symref', 'origin', 'HEAD'], repoPath),
-    /^ref:\s+refs\/heads\/main\s+HEAD$/m,
-    'Temporary origin must advertise its main HEAD.'
-  );
+  const diagnoseOrigin = (error, cwd = repoPath) => {
+    preserveFixture = true;
+    diagnosing = true;
+    const command = error?.fixtureCommand;
+    // Read the first failure's trace before any diagnostic command can obscure the defect.
+    const commandTrace = command?.tracePath && fs.existsSync(command.tracePath)
+      ? fs.readFileSync(command.tracePath, 'utf8') : null;
+    const inspect = (args, inspectCwd = cwd) => {
+      try {
+        return git(args, inspectCwd, { env: fixtureEnvironment() });
+      } catch (inspectError) {
+        return { args, status: inspectError.status, error: String(inspectError.stderr || inspectError.message).trim() };
+      }
+    };
+    try {
+      const originExists = fs.existsSync(originPath);
+      const headPath = path.join(originPath, 'HEAD');
+      const diagnostics = {
+        fixtureRoot: root,
+        failedGit: {
+          file: error?.file,
+          args: command?.args,
+          cwd: command?.cwd,
+          status: error?.status,
+          stderr: String(error?.stderr || error?.message || error),
+          tracePath: command?.tracePath,
+          commandTrace,
+        },
+        repositoryExists: fs.existsSync(repoPath),
+        originExists,
+        resolvedOriginPath: originExists ? fs.realpathSync.native(originPath) : null,
+        gitDirectory: inspect(['rev-parse', '--absolute-git-dir']),
+        originGitDirectory: originExists ? inspect(['rev-parse', '--absolute-git-dir'], originPath) : null,
+        originIsBare: originExists ? inspect(['rev-parse', '--is-bare-repository'], originPath) : null,
+        originHead: fs.existsSync(headPath) ? fs.readFileSync(headPath, 'utf8').trim() : null,
+        sourceHead: inspect(['rev-parse', 'HEAD']),
+        originMainCommit: originExists ? inspect(['rev-parse', 'HEAD'], originPath) : null,
+        originMainObject: originExists ? inspect(['cat-file', '-t', 'HEAD'], originPath) : null,
+        exactOriginUrl: inspect(['config', '--local', '--get-all', 'remote.origin.url']),
+        parsedOriginUrl: inspect(['remote', 'get-url', '--all', 'origin']),
+        remoteConfiguration: inspect(['config', '--local', '--get-regexp', '^(remote\\.|url\\.|core\\.gitproxy|protocol\\.)']),
+        directPathHead: inspect(['ls-remote', '--symref', originPath, 'HEAD']),
+        fileUrlHead: inspect(['ls-remote', '--symref', originUrl, 'HEAD']),
+        inheritedGitEnvironment,
+      };
+      const result = JSON.stringify(diagnostics, null, 2);
+      fs.writeFileSync(path.join(root, 'fixture-failure.json'), result);
+      process.stderr.write(`[fixture root preserved] ${root}\n`);
+      return result;
+    } finally {
+      diagnosing = false;
+    }
+  };
+
+  // Branch-existence probes are expected to miss once, not preserve a healthy fixture.
+  const isExpectedMissingRef = error => {
+    const args = error.fixtureCommand?.args || [];
+    return (args[0] === 'show-ref' && error.status === 1)
+      || (args[0] === 'rev-parse' && args[1] === '--verify' && [1, 128].includes(error.status));
+  };
+  const executeGit = (args, cwd = repoPath) => {
+    const tracePath = path.join(root, `git-${String(++traceNumber).padStart(3, '0')}.trace.log`);
+    try {
+      return git(args, cwd, { env: { ...fixtureEnvironment(), GIT_TRACE: tracePath } });
+    } catch (error) {
+      error.fixtureCommand = { args: [...args], cwd, tracePath };
+      throw error;
+    }
+  };
+  const runGit = (args, cwd = repoPath) => {
+    try {
+      return executeGit(args, cwd);
+    } catch (error) {
+      // An absent branch is normal first-run control flow, not fixture damage.
+      if (isExpectedMissingRef(error)) throw error;
+      const evidence = diagnoseOrigin(error, cwd);
+      if (!error.fixtureFailureReported) {
+        error.message += `\nLocal fixture Git failure (root preserved):\n${evidence}`;
+        error.fixtureFailureReported = true;
+      }
+      throw error;
+    }
+  };
+  t.mock.method(childProcess, 'execFileSync', (command, args, options = {}) => {
+    if (command !== 'git' || diagnosing) return execFileSync(command, args, options);
+    return runGit(args, options.cwd || repoPath);
+  });
+
+  try {
+    runGit(['init', '-b', 'main'], repoPath);
+    runGit(['config', 'user.email', 'test@example.com'], repoPath);
+    runGit(['config', 'user.name', 'AgentHub Test'], repoPath);
+    runGit(['config', 'commit.gpgsign', 'false'], repoPath);
+    // Keep detached Git maintenance out of this local fixture's setup.
+    runGit(['config', 'maintenance.auto', 'false'], repoPath);
+    runGit(['config', 'gc.auto', '0'], repoPath);
+    fs.writeFileSync(path.join(repoPath, 'README.md'), '# Temporary fixture\n');
+    runGit(['add', 'README.md'], repoPath);
+    runGit(['commit', '-m', 'Initial commit'], repoPath);
+    // Seed a fully materialized, main-headed bare origin with one synchronous local clone.
+    runGit(['clone', '--bare', '--no-hardlinks', repoPath, originPath], repoPath);
+    runGit(['remote', 'add', 'origin', originUrl], repoPath);
+    if (!fs.existsSync(originPath) || !fs.existsSync(path.join(originPath, 'HEAD'))) {
+      throw new Error(`Bare origin was not materialized at ${originPath}.`);
+    }
+    assert.equal(runGit(['rev-parse', '--is-bare-repository'], originPath), 'true');
+    assert.equal(fs.readFileSync(path.join(originPath, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/main');
+    assert.equal(runGit(['rev-parse', 'main'], originPath), runGit(['rev-parse', 'HEAD'], repoPath));
+    runGit(['fetch', 'origin', 'main'], repoPath);
+    assert.equal(runGit(['remote', 'get-url', 'origin'], repoPath), originUrl);
+    assert.match(
+      runGit(['ls-remote', '--symref', 'origin', 'HEAD'], repoPath),
+      /^ref:\s+refs\/heads\/main\s+HEAD$/m,
+      'Temporary origin must advertise its main HEAD.'
+    );
+    assert.equal(runGit(['cat-file', '-t', 'origin/main'], repoPath), 'commit');
+  } catch (error) {
+    if (!error.fixtureFailureReported) diagnoseOrigin(error, repoPath);
+    throw error;
+  }
+
   const project = db.createProject({
     name: 'Temporary PR summary fixture',
     github_url: 'https://github.com/example/fixture',
@@ -636,26 +756,31 @@ function createCodingFixture(t) {
       throw new Error(`Unexpected fake GitHub call: ${args.join(' ')}`);
     },
   };
-  function diagnoseOrigin(cwd = repoPath) {
-    const inspect = args => {
-      try { return git(args, cwd); } catch (error) { return String(error.stderr || error.message); }
-    };
-    return JSON.stringify({
-      root, repoPath, originPath,
-      repositoryExists: fs.existsSync(repoPath),
-      originExists: fs.existsSync(originPath),
-      originHead: fs.existsSync(path.join(originPath, 'HEAD')) ? fs.readFileSync(path.join(originPath, 'HEAD'), 'utf8').trim() : null,
-      originUrl: inspect(['remote', 'get-url', 'origin']),
-      remoteHead: inspect(['ls-remote', '--symref', 'origin', 'HEAD']),
-      remoteRefs: inspect(['ls-remote', 'origin']),
-    }, null, 2);
-  }
   return {
     db, project, repoPath, calls, dependencies, diagnoseOrigin,
+    root, originPath, runGit,
     coderRunner: require(path.join(root, 'src', 'coder')),
   };
-
 }
+
+test('a failing local setup push preserves its original fixture and command trace', async (t) => {
+  let fixture;
+  await t.test('push to an unavailable local origin', async (t) => {
+    fixture = createCodingFixture(t);
+    fs.renameSync(fixture.originPath, `${fixture.originPath}.unavailable`);
+    assert.throws(
+      () => fixture.runGit(['push', '--set-upstream', 'origin', 'main']),
+      /Local fixture Git failure|Could not read from remote repository|does not appear to be a git repository/
+    );
+    const evidence = JSON.parse(fs.readFileSync(path.join(fixture.root, 'fixture-failure.json'), 'utf8'));
+    assert.deepEqual(evidence.failedGit.args, ['push', '--set-upstream', 'origin', 'main']);
+    assert.match(evidence.failedGit.commandTrace, /git push --set-upstream origin main/);
+    assert.equal(evidence.originExists, false);
+    assert.equal(fs.realpathSync.native(fixture.root), fixture.root);
+    assert.ok(Object.values(evidence.inheritedGitEnvironment).every(value => value === 'present'));
+  });
+  assert.equal(fs.existsSync(fixture.root), true, 'Cleanup must retain a failed fixture at its original path.');
+});
 
 test('the coding runner sends a complete structured PR body with repository-relative Markdown', async (t) => {
   const env = createCodingFixture(t);
