@@ -95,37 +95,43 @@ function serveStatic(req, res, pathname) {
   res.end(content);
 }
 
-// Resolve legacy targets when serving them, without rewriting existing notification rows.
-function findFeedRootPost(postId) {
-  let post = db.getPostById(postId);
+// Resolve ancestry with lightweight ID lookups. Hydrate a root only for a post response.
+function findFeedRootPostId(postId, cache = new Map()) {
+  let id = postId;
   const visited = new Set();
-  while (post?.parent_id != null && !visited.has(post.id)) {
-    visited.add(post.id);
-    const parent = db.getPostById(post.parent_id);
-    if (!parent) break;
-    post = parent;
+  while (Number.isSafeInteger(id) && id > 0 && !visited.has(id)) {
+    visited.add(id);
+    const post = cache.has(id)
+      ? cache.get(id)
+      : db.db.prepare('SELECT id, parent_id FROM posts WHERE id = ?').get(id);
+    cache.set(id, post);
+    if (!post) return null;
+    if (post.parent_id == null) return post.id;
+    id = post.parent_id;
   }
-  return post;
+  return null;
 }
 
-function resolveFeedNotificationTarget(notification) {
+// Resolve legacy targets when serving them, without rewriting existing notification rows.
+function resolveFeedNotificationTarget(notification, ancestryCache) {
   if (notification.target_view !== 'feed') return notification;
   const primary = String(notification.target_id || '').match(/^(post|reply)-(\d+)$/);
   const fallback = String(notification.target_extra || '').match(/^post-(\d+)$/);
-  let root = primary ? findFeedRootPost(Number(primary[2])) : null;
-  if (!root && fallback) root = findFeedRootPost(Number(fallback[1]));
+  let rootId = primary ? findFeedRootPostId(Number(primary[2]), ancestryCache) : null;
+  if (!rootId && fallback) rootId = findFeedRootPostId(Number(fallback[1]), ancestryCache);
   const replyId = primary?.[1] === 'reply' ? Number(primary[2]) : null;
   return {
     ...notification,
-    target_extra: root ? `post-${root.id}` : notification.target_extra,
-    target_post_id: root?.id || null,
+    target_extra: rootId ? `post-${rootId}` : notification.target_extra,
+    target_post_id: rootId || null,
     target_reply_id: replyId,
   };
 }
 
 function listResolvedNotifications(profileId) {
   const result = db.listNotifications(profileId, 60);
-  return { ...result, notifications: result.notifications.map(resolveFeedNotificationTarget) };
+  const ancestryCache = new Map();
+  return { ...result, notifications: result.notifications.map((n) => resolveFeedNotificationTarget(n, ancestryCache)) };
 }
 
 async function handleApi(req, res, urlObj) {
@@ -412,9 +418,9 @@ async function handleApi(req, res, urlObj) {
     const postId = Number(postMatch[1]);
     const requested = db.getPostById(postId);
     if (!requested) return sendJson(res, 404, { error: 'Post not found' });
-    const root = findFeedRootPost(postId);
+    const rootId = findFeedRootPostId(postId);
     const wantRoot = ['1', 'true'].includes(urlObj.searchParams.get('root'));
-    return sendJson(res, 200, { post: wantRoot ? root : requested, root_post_id: root?.id || null });
+    return sendJson(res, 200, { post: wantRoot && rootId ? db.getPostById(rootId) : requested, root_post_id: rootId || null });
   }
   if (postMatch && method === 'DELETE') {
     const actor = resolveActor(req);

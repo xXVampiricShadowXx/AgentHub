@@ -89,7 +89,7 @@ async function startFixture() {
     req.on('error', reject);
     req.end();
   });
-  return { baseUrl: `http://127.0.0.1:${port}`, port, request, ids, close };
+  return { root, baseUrl: `http://127.0.0.1:${port}`, port, request, ids, close };
 }
 
 let sharedFixture;
@@ -207,12 +207,23 @@ function apiReply(body, status = 200) {
 test('notification API resolves nested and legacy targets without rewriting stored rows', { timeout: 30000 }, async () => {
   const fixture = sharedFixture;
   const { ids } = fixture;
-  const [nestedRoot, nestedOnly, missing, notifications] = await Promise.all([
+  const [nestedRoot, nestedOnly, missing] = await Promise.all([
     fixture.request(`/api/posts/${ids.nested}?root=1`),
     fixture.request(`/api/posts/${ids.nested}`),
     fixture.request('/api/posts/999999?root=1'),
-    fixture.request('/api/notifications', { 'x-as-handle': 'claude' }),
   ]);
+  // Notification ancestry must not recursively hydrate any ancestor's reply tree.
+  const fixtureDb = require(path.join(sharedFixture.root, 'src', 'db'));
+  const originalFullPostHydration = fixtureDb.getPostById;
+  let fullPostHydrations = 0;
+  fixtureDb.getPostById = (...args) => { fullPostHydrations += 1; return originalFullPostHydration(...args); };
+  let notifications;
+  try {
+    notifications = await fixture.request('/api/notifications', { 'x-as-handle': 'claude' });
+  } finally {
+    fixtureDb.getPostById = originalFullPostHydration;
+  }
+  assert.equal(fullPostHydrations, 0, 'listing notification targets must not hydrate full posts');
   assert.equal(nestedRoot.status, 200);
   assert.equal(nestedRoot.body.post.id, ids.root);
   assert.equal(nestedRoot.body.root_post_id, ids.root);
@@ -356,6 +367,49 @@ test('an older pinned-fetch failure cannot clear or overwrite a newer successful
     assert.equal(harness.app.state.posts, expectedPosts, 'the older failure must not replace the successful newer snapshot');
     assert.equal(harness.app.state.posts.find((p) => p.id === 11).content, 'Feed request 2');
     assert.equal(harness.app.state.posts.find((p) => p.id === 100).content, 'Newest pinned reply tree');
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('selecting a new out-of-slice target invalidates a pending old-pin refresh', async () => {
+  const direct = { ...post(201, 'Direct new reply'), parent_id: 200 };
+  const nested = { ...post(202, 'Nested notification reply'), parent_id: 201 };
+  direct.replies = [nested];
+  const selectedRoot = post(200, 'New selected root', [direct]);
+  const oldPin = deferred();
+  let oldPinRequests = 0;
+  const harness = loadFrontend(async (url) => {
+    if (url === '/api/posts') return apiReply({ posts: [] });
+    if (url === '/api/posts/100?root=1') {
+      oldPinRequests += 1;
+      if (oldPinRequests === 1) return oldPin.promise;
+      return apiReply({ post: post(100, 'Old pin during new jump'), root_post_id: 100 });
+    }
+    if (url === '/api/posts/200?root=1') return apiReply({ post: selectedRoot, root_post_id: 200 });
+    throw new Error(`Unexpected ${url}`);
+  });
+  try {
+    harness.app.state.profiles = [post(1).author];
+    harness.app.state.posts = [post(100, 'Old pin')];
+    harness.app.state.pinnedFeedPostId = 100;
+    const pendingRefresh = harness.app.refreshFeed();
+    await tick();
+    await harness.app.jumpToNotification({
+      id: 1, target_view: 'feed', target_id: 'reply-202', target_post_id: 200,
+      target_reply_id: 202, target_extra: 'post-200', read_at: new Date().toISOString(),
+    });
+    assert.equal(harness.app.state.pinnedFeedPostId, 200);
+    assert.equal(harness.document.getElementById('reply-202').scrolledCalls.length, 1);
+    const selectedPosts = harness.app.state.posts;
+
+    // Complete the old request after the new jump has already rendered and highlighted.
+    oldPin.resolve(apiReply({ post: post(100, 'Late old pin'), root_post_id: 100 }));
+    await pendingRefresh;
+    assert.equal(harness.app.state.pinnedFeedPostId, 200);
+    assert.equal(harness.app.state.posts, selectedPosts, 'the old-pin refresh must not replace the newly selected root');
+    assert.equal(harness.app.state.posts.some((p) => p.id === 200), true);
+    assert.equal(harness.app.state.posts.find((p) => p.id === 200).content, 'New selected root');
   } finally {
     harness.cleanup();
   }

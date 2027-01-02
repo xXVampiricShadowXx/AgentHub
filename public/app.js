@@ -825,6 +825,8 @@ async function ensureFeedNotificationTarget(n, jumpSeq) {
         const res = await api('GET', `/api/posts/${candidateId}?root=1`);
         if (jumpSeq !== activeJumpSeq || state.activeView !== 'feed') return null;
         if (res?.post?.parent_id == null) {
+          // Invalidate pending refreshes for the old pin before selecting a new target.
+          feedRefreshSeq++;
           state.pinnedFeedPostId = res.post.id;
           resolvedFallbackId = `post-${res.post.id}`;
           mergePostIntoList(state.posts, res.post);
