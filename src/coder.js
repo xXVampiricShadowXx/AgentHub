@@ -243,6 +243,34 @@ function pickUniqueBranchName(repoPath, baseName, options = {}) {
   return selectUniqueBranchName(baseName, existing, options);
 }
 
+function fetchRemoteBase(repoPath) {
+  // Resolve origin itself instead of trusting a stale or missing origin/HEAD.
+  let step = 'resolve the default branch from origin';
+  try {
+    const head = runGit(['ls-remote', '--symref', 'origin', 'HEAD'], repoPath);
+    const match = /^ref:[ \t]+refs\/heads\/(\S+)[ \t]+HEAD\r?$/m.exec(head);
+    if (!match) throw new Error('Remote HEAD does not point to a branch.');
+    const baseBranch = match[1];
+    const trackingRef = `refs/remotes/origin/${baseBranch}`;
+
+    step = `fetch origin/${baseBranch}`;
+    // Update only this tracking ref. Do not alter HEAD, FETCH_HEAD, or any worktree.
+    runGit([
+      'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=',
+      'origin', `+refs/heads/${baseBranch}:${trackingRef}`,
+    ], repoPath, 60000);
+
+    step = `resolve the fetched commit for origin/${baseBranch}`;
+    const baseRef = runGit(['rev-parse', '--verify', `${trackingRef}^{commit}`], repoPath);
+    if (!baseRef) throw new Error('Git returned no commit ID.');
+    return { baseBranch, baseRef };
+  } catch (err) {
+    const detail = String(err.stderr?.toString().trim() || err.message)
+      .replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@');
+    throw new Error(`Failed to ${step}: ${detail}`, { cause: err });
+  }
+}
+
 function localBranchExists(repoPath, branchName, execGit = runGit) {
   if (!branchName || String(branchName).startsWith('-')) return false;
   try {
@@ -284,14 +312,13 @@ function countCommitsAhead(repoPath, baseRef, targetRef, execGit = runGit) {
   }
 }
 
+function worktreeStatus(worktreePath, execGit = runGit) {
+  return execGit(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], worktreePath);
+}
+
 function removeWorktree(repoPath, worktreePath, execGit = runGit) {
-  if (!worktreePath) return;
-  try {
-    execGit(['worktree', 'remove', '--force', worktreePath], repoPath, 15000);
-  } catch {
-    try { fs.rmSync(worktreePath, { recursive: true, force: true }); } catch {}
-    try { execGit(['worktree', 'prune'], repoPath, 15000); } catch {}
-  }
+  // Never discard edits: Git also rechecks for changes made after our status call.
+  if (worktreePath) execGit(['worktree', 'remove', worktreePath], repoPath, 15000);
 }
 
 function cleanupFailedBranch({
@@ -360,7 +387,19 @@ function cleanupWorktreeAndBranch({
   runGit: execGit = runGit,
 }) {
   if (worktreeCreated && worktreePath) {
-    removeWorktree(repoPath, worktreePath, execGit);
+    const recovery = { deleted: false, worktreePath, branchName };
+    try {
+      if (worktreeStatus(worktreePath, execGit)) {
+        return { ...recovery, reason: 'dirty_worktree' };
+      }
+    } catch (err) {
+      return { ...recovery, reason: 'worktree_status_failed', error: err.message };
+    }
+    try {
+      removeWorktree(repoPath, worktreePath, execGit);
+    } catch (err) {
+      return { ...recovery, reason: 'worktree_remove_failed', error: err.message };
+    }
   }
   if (jobSucceeded) {
     return { deleted: false, reason: 'job_succeeded' };
@@ -520,25 +559,31 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
   let branchCreated = false;
   let branchPushed = false;
   let jobSucceeded = false;
+  let failure;
 
   db.updateCodingJob(job.id, {
     status: 'running',
-    branch_name: branchName,
-    worktree_path: worktreePath,
+    branch_name: '',
+    worktree_path: '',
     started_at: new Date().toISOString(),
-    log_summary: `Preparing isolated git worktree...`,
+    log_summary: localOnly ? 'Preparing isolated git worktree...' : 'Fetching the default branch from origin...',
   });
   events.broadcast('coding_jobs_changed', { job_id: job.id });
 
   try {
-    const detectedBase = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath);
-    baseBranch = detectedBase && detectedBase !== 'HEAD' ? detectedBase : 'main';
-    baseRef = runGit(['rev-parse', 'HEAD'], repoPath);
+    if (localOnly) {
+      // Local verification is intentionally independent of a GitHub remote.
+      const detectedBase = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath);
+      baseBranch = detectedBase && detectedBase !== 'HEAD' ? detectedBase : 'main';
+      baseRef = runGit(['rev-parse', 'HEAD'], repoPath);
+    } else {
+      ({ baseBranch, baseRef } = fetchRemoteBase(repoPath));
+    }
     branchName = pickUniqueBranchName(repoPath, baseBranchName, { jobId: job.id, checkRemote: !localOnly });
 
     db.updateCodingJob(job.id, {
       branch_name: branchName,
-      log_summary: `Creating isolated git worktree on branch ${branchName}...`,
+      log_summary: `Creating ${branchName} from ${localOnly ? baseBranch : `origin/${baseBranch}`} (${baseRef.slice(0, 12)})...`,
     });
     events.broadcast('coding_jobs_changed', { job_id: job.id });
 
@@ -556,6 +601,7 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
     branchCreated = true;
 
     db.updateCodingJob(job.id, {
+      worktree_path: worktreePath,
       log_summary: `Running @${agent.handle} inside isolated worktree (${branchName})...`,
     });
     events.broadcast('coding_jobs_changed', { job_id: job.id });
@@ -585,7 +631,7 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
     if (localOnly && verify) await verify({ worktreePath, baseRef, branchName, summaryText });
 
     // Stage & commit any uncommitted changes left by the agent
-    const statusOut = runGit(['status', '--porcelain'], worktreePath);
+    const statusOut = worktreeStatus(worktreePath);
     if (statusOut) {
       runGit(['add', '-A'], worktreePath);
       const commitMsg = `${job.title}${job.issue_number ? ` (#${job.issue_number})` : ''}\n\nImplemented by @${agent.handle} via AgentHub.`;
@@ -659,15 +705,9 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
     events.broadcast('notifications_changed', {});
     events.broadcast('runner_status', db.getAllSettings());
   } catch (err) {
-    const failedJob = db.updateCodingJob(job.id, {
-      status: 'failed',
-      log_summary: String(err.message || 'Coding job failed').slice(0, 600),
-      finished_at: new Date().toISOString(),
-    });
-    db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'coding_error', 'error', err.message);
-    events.broadcast('coding_jobs_changed', { job: failedJob });
+    failure = err;
   } finally {
-    cleanupWorktreeAndBranch({
+    const cleanup = cleanupWorktreeAndBranch({
       repoPath,
       worktreePath,
       branchName,
@@ -678,6 +718,24 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
       jobSucceeded,
       checkRemote: !localOnly,
     });
+    if (failure) {
+      const noBranch = ['branch_not_created', 'branch_not_found', 'missing_arguments'];
+      const recovery = cleanup.worktreePath
+        ? `Worktree preserved for recovery at ${cleanup.worktreePath} (branch ${cleanup.branchName}).\n`
+        : !cleanup.deleted && !noBranch.includes(cleanup.reason)
+          ? `Branch ${branchName} preserved for recovery.\n`
+          : '';
+      const detail = String(failure.message || 'Coding job failed');
+      const summary = recovery + detail + (cleanup.error ? `\nCleanup: ${cleanup.error}` : '');
+      const failedJob = db.updateCodingJob(job.id, {
+        status: 'failed',
+        worktree_path: cleanup.worktreePath || '',
+        log_summary: summary.slice(0, 600),
+        finished_at: new Date().toISOString(),
+      });
+      db.addRunnerLog(agent.id, 'coding_job', String(job.id), 'coding_error', 'error', summary);
+      events.broadcast('coding_jobs_changed', { job: failedJob });
+    }
   }
 }
 
