@@ -115,9 +115,14 @@ function prBullets(items, fallback) {
   for (const item of Array.isArray(items) ? items : []) {
     const text = normalizePrText(item);
     if (!text || !isBalancedPrMarkdown(text)) continue;
-    if (length + text.length + 2 > 5000) break;
-    output.push(`- ${text}`);
-    length += text.length + 3;
+    const [firstLine, ...continuationLines] = text.split('\n');
+    const rendered = [
+      `- ${firstLine}`,
+      ...continuationLines.map(line => line.trim() ? `  ${line}` : ''),
+    ].join('\n');
+    if (length + rendered.length > 5000) break;
+    output.push(rendered);
+    length += rendered.length + 1;
   }
   return output.join('\n') || `- ${fallback}`;
 }

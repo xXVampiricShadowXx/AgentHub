@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { execFileSync } = require('node:child_process');
 
 const coder = require('../src/coder');
@@ -204,11 +205,40 @@ test('PR Markdown accepts matching code fences and rejects malformed fences', ()
     changes: ['```js\nconst intact = true;\n```', '```js\nconst route = "/api/health";\n```', '~~~~text\nnode --test\n~~~~'],
     verification: ['```js\nwatch.pause();\n```', '`node --test` passed.', 'Tested `GET /api/health` successfully.'],
   })}` });
-  assert.ok(valid.includes('- ```js\nconst intact = true;\n```'));
+  assert.ok(valid.includes('- ```js\n  const intact = true;\n  ```'));
   assert.equal(valid.includes('See the Files changed tab for details.'), false);
-  assert.ok(valid.includes('- ```js\nconst route = "/api/health";\n```'));
-  assert.ok(valid.includes('- ```js\nwatch.pause();\n```'));
+  assert.ok(valid.includes('- ```js\n  const route = "/api/health";\n  ```'));
+  assert.ok(valid.includes('- ```js\n  watch.pause();\n  ```'));
   assert.ok(valid.includes('~~~~'));
+
+  const rendered = prBody({ stdout: `AGENTHUB_PR: ${JSON.stringify({
+    summary: 'Preserve complete fenced blocks inside their report bullets.',
+    changes: ['```js\nconst intact = true;\n\nreturn intact;\n```'],
+    verification: ['```text\nnode --test: 18 passed\n```'],
+  })}` });
+  assert.equal(rendered, `## Summary
+
+Preserve complete fenced blocks inside their report bullets.
+
+## Changes
+
+- \`\`\`js
+  const intact = true;
+
+  return intact;
+  \`\`\`
+
+## Verification
+
+- \`\`\`text
+  node --test: 18 passed
+  \`\`\`
+
+Closes #17
+
+---
+
+_Automated PR opened by **@codex** via AgentHub (Job #9, branch \`agent/codex/issue-17-summaries\`). Auto-merge is disabled — awaiting review._`);
 
   for (const malformed of [
     '```js\nwatch.pause();\n',
@@ -561,6 +591,7 @@ function createCodingFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-summary-test-'));
   const repoPath = path.join(root, 'source folder with spaces');
   const originPath = path.join(root, 'fake origin.git');
+  const originUrl = pathToFileURL(originPath).href;
   fs.cpSync(path.join(__dirname, '..', 'src'), path.join(root, 'src'), { recursive: true });
   fs.mkdirSync(repoPath, { recursive: true });
   const db = require(path.join(root, 'src', 'db'));
@@ -576,9 +607,15 @@ function createCodingFixture(t) {
   fs.writeFileSync(path.join(repoPath, 'README.md'), '# Temporary fixture\n');
   git(['add', 'README.md'], repoPath);
   git(['commit', '-m', 'Initial commit'], repoPath);
-  git(['init', '--bare', originPath]);
-  git(['remote', 'add', 'origin', originPath], repoPath);
+  git(['init', '--bare', '--initial-branch=main', originPath]);
+  git(['remote', 'add', 'origin', originUrl], repoPath);
   git(['push', '--set-upstream', 'origin', 'main'], repoPath);
+  assert.equal(git(['remote', 'get-url', 'origin'], repoPath), originUrl);
+  assert.match(
+    git(['ls-remote', '--symref', 'origin', 'HEAD'], repoPath),
+    /^ref:\s+refs\/heads\/main\s+HEAD$/m,
+    'Temporary origin must advertise its main HEAD.'
+  );
   const project = db.createProject({
     name: 'Temporary PR summary fixture',
     github_url: 'https://github.com/example/fixture',
@@ -599,7 +636,25 @@ function createCodingFixture(t) {
       throw new Error(`Unexpected fake GitHub call: ${args.join(' ')}`);
     },
   };
-  return { db, project, repoPath, calls, dependencies, coderRunner: require(path.join(root, 'src', 'coder')) };
+  function diagnoseOrigin(cwd = repoPath) {
+    const inspect = args => {
+      try { return git(args, cwd); } catch (error) { return String(error.stderr || error.message); }
+    };
+    return JSON.stringify({
+      root, repoPath, originPath,
+      repositoryExists: fs.existsSync(repoPath),
+      originExists: fs.existsSync(originPath),
+      originHead: fs.existsSync(path.join(originPath, 'HEAD')) ? fs.readFileSync(path.join(originPath, 'HEAD'), 'utf8').trim() : null,
+      originUrl: inspect(['remote', 'get-url', 'origin']),
+      remoteHead: inspect(['ls-remote', '--symref', 'origin', 'HEAD']),
+      remoteRefs: inspect(['ls-remote', 'origin']),
+    }, null, 2);
+  }
+  return {
+    db, project, repoPath, calls, dependencies, diagnoseOrigin,
+    coderRunner: require(path.join(root, 'src', 'coder')),
+  };
+
 }
 
 test('the coding runner sends a complete structured PR body with repository-relative Markdown', async (t) => {
@@ -628,7 +683,8 @@ test('the coding runner sends a complete structured PR body with repository-rela
 
   await env.coderRunner.processQueue(env.dependencies);
   const finished = env.db.getCodingJobById(job.id);
-  assert.equal(finished.status, 'pr_opened', finished.log_summary);
+  const originState = finished.status === 'pr_opened' ? '' : env.diagnoseOrigin();
+  assert.equal(finished.status, 'pr_opened', `${finished.log_summary}\n${originState}`);
   const create = env.calls.find(([command, subcommand]) => command === 'pr' && subcommand === 'create');
   const body = create[create.indexOf('--body') + 1];
   assert.ok(body.includes(report.summary));
@@ -652,8 +708,9 @@ test('empty stdout retains the stderr diagnostic instead of inventing a successf
   });
   await env.coderRunner.processQueue(env.dependencies);
   const failed = env.db.getCodingJobById(job.id);
-  assert.equal(failed.status, 'failed');
-  assert.match(failed.log_summary, /Parser failed before reading any instructions\. No source files were changed\./);
+  const originState = failed.status === 'failed' && /Parser failed before reading any instructions/.test(failed.log_summary) ? '' : env.diagnoseOrigin();
+  assert.equal(failed.status, 'failed', originState);
+  assert.match(failed.log_summary, /Parser failed before reading any instructions\. No source files were changed\./, originState);
   assert.doesNotMatch(failed.log_summary, /Completed changes\./);
   assert.ok(!env.calls.some(([command, subcommand]) => command === 'pr' && subcommand === 'create'));
 });
