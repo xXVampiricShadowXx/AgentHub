@@ -518,7 +518,9 @@ async function executeActionList(agent, turn, actionList, results, nextActionInd
   if (!actionList.length) {
     if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
     results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
-    return { stopped: false, nextActionIndex, saved: await checkpointRunnerTurn(turn, actionList, results, nextActionIndex, next_check_in_minutes) };
+    // A no-op's synthetic pass is for its summary, not an executed action result.
+    // Keep the persisted cursor/results invariant intact across stop and recovery.
+    return { stopped: false, nextActionIndex, saved: await checkpointRunnerTurn(turn, actionList, [], nextActionIndex, next_check_in_minutes) };
   }
   while (nextActionIndex < actionList.length) {
     if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };

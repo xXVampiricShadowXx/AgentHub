@@ -234,16 +234,6 @@ function migrateRunnerWakeIdentities() {
     for (const ids of ownership.values()) {
       if (ids.length > 1) for (const id of ids) quarantined.add(id);
     }
-    for (const candidate of candidates) {
-      if (!candidate.agentId || !candidate.identity || quarantined.has(candidate.id)) continue;
-      const conflict = db.prepare(`SELECT id FROM runner_wake_events
-        WHERE id <> ? AND event_identity = ? AND agent_id IS NOT NULL AND agent_id <> ? LIMIT 1`)
-        .get(candidate.id, candidate.identity, candidate.agentId);
-      if (conflict) {
-        quarantined.add(candidate.id);
-        quarantined.add(conflict.id);
-      }
-    }
     // Quarantine every conflicting identity before assigning any single row.
     // Re-runs cannot assign one duplicate ahead of the quarantine update.
     for (const candidate of candidates) {

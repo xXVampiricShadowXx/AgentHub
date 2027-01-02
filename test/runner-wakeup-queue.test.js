@@ -1083,7 +1083,7 @@ test('stop during issue creation suppresses only the post-await local project mu
   const issueEntered = deferred();
   const releaseIssue = deferred();
   const github = require('../src/github');
-  t.mock.method(github, 'getRepoActivity', async () => ({ available: true, digest: 'fixture', prs: [] }));
+  t.mock.method(github, 'getRepoActivity', async () => ({ available: true, digest: 'fixture', issues: [], prs: [] }));
   t.mock.method(github, 'createGitHubIssue', async () => {
     issueEntered.resolve();
     await releaseIssue.promise;
@@ -1101,4 +1101,118 @@ test('stop during issue creation suppresses only the post-await local project mu
   assert.equal(stopped.lease_token, null);
   assert.equal(stopped.context.runner_turn.results[0].detail.includes('example.invalid/issues/402'), true);
   assert.equal(current.db.getProjectById(project.id).notes, 'Existing coordination note.');
+});
+
+test('different profile ownership survives repeated identity migration for a shared group event', async t => {
+  let current = fixture(t, ['shared-owner-a', 'shared-owner-b']);
+  const reopenFixture = current.reopen;
+  const ownerA = current.db.getProfileByHandle('shared-owner-a');
+  const ownerB = current.db.getProfileByHandle('shared-owner-b');
+  const context = {
+    type: 'group_mention', target_id: 'shared-root', root_post_id: 'shared-root', sender_id: 17,
+    content: 'One group event is independently delivered to both mentioned owners.',
+  };
+  const first = current.runner.enqueueWakeup('shared-owner-a', 'group_mention', context, { delayMs: 0 });
+  const second = current.runner.enqueueWakeup('shared-owner-b', 'group_mention', context, { delayMs: 0 });
+  assert.equal(first.inserted, true);
+  assert.equal(second.inserted, true);
+  assert.notEqual(first.event.id, second.event.id);
+  assert.equal(first.event.agent_id, ownerA.id);
+  assert.equal(second.event.agent_id, ownerB.id);
+  assert.equal(first.event.event_identity, second.event.event_identity);
+  assert.ok(first.event.event_identity);
+  const ids = [first.event.id, second.event.id].sort((a, b) => a - b);
+  const original = ids.map(id => {
+    const event = current.db.getRunnerWakeupById(id);
+    return { agentId: event.agent_id, identity: event.event_identity, context: event.context };
+  });
+  for (let cycle = 0; cycle < 3; cycle++) {
+    for (const [index, id] of ids.entries()) {
+      const event = current.db.getRunnerWakeupById(id);
+      assert.equal(event.agent_id, original[index].agentId, `Owner changed in migration cycle ${cycle}`);
+      assert.equal(event.event_identity, original[index].identity);
+      assert.equal(event.status, 'pending');
+      assert.deepEqual(event.context, original[index].context);
+    }
+    const eligible = current.db.listRunnerWakeEvents({ autoRunnableOnly: true })
+      .filter(event => ids.includes(event.id)).map(event => event.id).sort((a, b) => a - b);
+    assert.deepEqual(eligible, ids, `Both distinct owners remain runnable in migration cycle ${cycle}`);
+    if (cycle < 2) current = { ...current, ...reopenFixture() };
+  }
+  const duplicate = current.runner.enqueueWakeup('shared-owner-a', 'group_mention', context, { delayMs: 0 });
+  assert.equal(duplicate.inserted, false, 'Per-owner duplicate dedupe is retained');
+  assert.equal(duplicate.event.id, first.event.id);
+});
+
+test('empty action checkpoints remain recoverable when stop interrupts the following snapshot', { timeout: 30_000 }, async t => {
+  let current = fixture(t, ['empty-checkpoint-stop']);
+  const agent = current.db.getProfileByHandle('empty-checkpoint-stop');
+  const projectDir = path.join(current.dir, 'empty-checkpoint-project');
+  fs.mkdirSync(projectDir);
+  current.db.createProject({
+    name: 'Empty checkpoint project', local_path: projectDir, github_url: 'acme/empty-checkpoint', allow_agent_coding: 1,
+  });
+  const receipt = current.runner.enqueueWakeup('empty-checkpoint-stop', 'dm', {
+    type: 'direct_message', target_id: 'empty-checkpoint-stop', dm_id: 'empty-checkpoint-stop', sender_id: 101,
+  }, { delayMs: 0 });
+  const github = require('../src/github');
+  const enteredPostSnapshot = deferred();
+  const releasePostSnapshot = deferred();
+  let activityCalls = 0;
+  t.mock.method(github, 'getRepoActivity', async () => {
+    activityCalls++;
+    if (activityCalls === 2) {
+      enteredPostSnapshot.resolve();
+      await releasePostSnapshot.promise;
+    }
+    return { available: true, digest: `empty-checkpoint-${activityCalls}`, issues: [], prs: [] };
+  });
+  let providerCalls = 0;
+  global.fetch = async () => {
+    providerCalls++;
+    return { ok: true, status: 200, json: async () => ({
+      choices: [{ message: { content: JSON.stringify({ actions: [], next_check_in_minutes: 7 }) } }],
+    }) };
+  };
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await enteredPostSnapshot.promise;
+  current.runner.stop();
+  releasePostSnapshot.resolve();
+  assert.deepEqual(await inFlight, { skipped: true, reason: 'Runner stopped during turn' });
+  assert.equal(providerCalls, 1);
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(stopped.status, 'pending');
+  assert.equal(stopped.lease_token, null);
+  assert.deepEqual(stopped.context.runner_turn.actions, []);
+  assert.equal(stopped.context.runner_turn.nextActionIndex, 0);
+  assert.equal(stopped.context.runner_turn.next_check_in_minutes, 7);
+  assert.deepEqual(stopped.context.runner_turn.results, [], 'Only executed action results are persisted before stop recovery');
+
+  current = current.reopen();
+  const recoveredGithub = require('../src/github');
+  t.mock.method(recoveredGithub, 'getRepoActivity', async () => ({
+    available: true, digest: 'empty-checkpoint-resumed', issues: [], prs: [],
+  }));
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const recovered = await current.runner.drainPendingWakeups();
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  assert.equal(providerCalls, 1, 'The completed provider response is not requested again');
+  const terminal = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(terminal.status, 'completed');
+  assert.equal(terminal.lease_token, null);
+  assert.equal(terminal.last_error, '');
+  assert.deepEqual(terminal.context.runner_turn.actions, []);
+  assert.equal(terminal.context.runner_turn.nextActionIndex, 0);
+  assert.equal(terminal.context.runner_turn.next_check_in_minutes, 7);
+  assert.deepEqual(terminal.context.runner_turn.results, [], 'Only executed action results are persisted');
+  assert.ok(current.db.getProfileByHandle(agent.handle, true).next_checkin_at);
+  assert.equal(activityCalls, 2, 'Stop interrupts the post-provider snapshot, not an earlier phase');
+  const successfulLogs = current.db.listRunnerLogs(20).filter(log => log.profile_id === agent.id && log.status === 'ok');
+  assert.equal(successfulLogs.length, 1);
+  assert.equal(successfulLogs[0].action, 'pass');
+  assert.match(successfulLogs[0].detail, /Checked everything; nothing needed right now/);
+  assert.equal((await current.runner.drainPendingWakeups()).reason, 'No eligible wake events');
+  assert.equal(providerCalls, 1);
+  assert.equal(current.db.listRunnerLogs(20).filter(log => log.profile_id === agent.id && log.status === 'ok').length, 1);
 });
