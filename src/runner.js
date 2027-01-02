@@ -81,6 +81,9 @@ function nextEligibleAt(agentOrHandle, now = Date.now(), eligibility = null) {
 function notifyRunnerIdle() {
   for (const resolve of idleWaiters) resolve();
   idleWaiters.clear();
+  // stop() can release an earlier drain's waiters while it is still draining.
+  // Only the genuinely idle current epoch is allowed to arm the next drain.
+  if (started && !isBusy && !isDraining) scheduleDrain();
 }
 
 function waitForRunnerIdle() {
@@ -359,8 +362,12 @@ async function callProvider(agent, system, user) {
   throw new Error(`Provider "${provider}" is Desktop/MCP mode. Switch to CLI or OpenAI-Compatible for autonomous runs.`);
 }
 
-async function executeAction(agent, actionObj) {
+async function executeAction(agent, actionObj, isActive = () => true) {
   const act = String(actionObj?.action || 'pass').toLowerCase();
+  // A receipt is owned by its immutable profile ID. A provider await may have
+  // allowed the captured handle to be renamed and reused by another profile.
+  agent = db.getProfileById(agent.id, true);
+  if (!agent) return { action: 'pass', detail: 'Skipped action because the original actor no longer exists' };
   if (['group_chat', 'create_post', 'reply_post', 'send_dm'].includes(act)) {
     actionObj = { ...actionObj, content: stripSelfMention(agent.handle, actionObj.content) };
     if (!actionObj.content) return { action: 'pass', detail: 'Skipped empty message' };
@@ -439,8 +446,17 @@ async function executeAction(agent, actionObj) {
       labels: actionObj.labels || [],
       actorHandle: agent.handle,
     });
+    if (!isActive()) {
+      return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}; runner stopped before the local project update` };
+    }
+    // Refresh after the external await as well: the first actor may have been
+    // renamed again, or removed, without changing this receipt's immutable ID.
+    const currentActor = db.getProfileById(agent.id, true);
+    if (!currentActor) {
+      return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}; original actor missing, skipped local project update` };
+    }
     const updated = db.updateProject(project.id, {
-      append_note: `[${agent.display_name}] Filed GitHub issue: ${issue.title} (${issue.url})`,
+      append_note: `[${currentActor.display_name}] Filed GitHub issue: ${issue.title} (${issue.url})`,
     });
     events.broadcast('projects_changed', { project: updated });
     return { action: 'create_github_issue', detail: `Filed issue on ${issue.repo}: ${issue.url}` };
@@ -477,6 +493,52 @@ async function executeAction(agent, actionObj) {
     return { action: 'update_status', detail: actionObj.status_text };
   }
   return { action: 'pass', detail: 'Skipped unrecognized action' };
+}
+
+async function checkpointRunnerTurn({ agent, wakeup, context, turnEpoch }, actionList, results, nextActionIndex, next_check_in_minutes) {
+  if (!wakeup) return true;
+  return Boolean(await db.checkpointRunnerWakeup(wakeup.id, wakeup.lease_token, {
+    agentId: agent.id,
+    allowReleased: turnEpoch !== stopEpoch,
+    context: {
+      ...context,
+      runner_turn: {
+        actions: actionList,
+        nextActionIndex,
+        results,
+        next_check_in_minutes,
+      },
+    },
+  }));
+}
+
+async function executeActionList(agent, turn, actionList, results, nextActionIndex = 0, next_check_in_minutes = null) {
+  const { wakeup, turnEpoch } = turn;
+  if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+  if (!actionList.length) {
+    if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+    results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
+    return { stopped: false, nextActionIndex, saved: await checkpointRunnerTurn(turn, actionList, results, nextActionIndex, next_check_in_minutes) };
+  }
+  while (nextActionIndex < actionList.length) {
+    if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex };
+    const actObj = actionList[nextActionIndex];
+    let result;
+    try { result = await executeAction(agent, actObj, () => turnEpoch === stopEpoch); }
+    catch (actErr) { result = { action: actObj?.action || 'error', detail: actErr.message }; }
+    const completedIndex = nextActionIndex + 1;
+    const settled = [...results, result];
+    const saved = await checkpointRunnerTurn(turn, actionList, settled, completedIndex, next_check_in_minutes);
+    // Record the completion of an action already in flight through stop(),
+    // but never start the next one. A replaced claim is never overwritten.
+    if (wakeup && !saved) {
+      if (turnEpoch !== stopEpoch) return { stopped: true, nextActionIndex: completedIndex };
+      throw new Error('Wake receipt lease changed before the action checkpoint could be saved');
+    }
+    results.push(result);
+    nextActionIndex = completedIndex;
+  }
+  return { stopped: false, nextActionIndex };
 }
 
 async function runAgentTurn(handle, triggerType, context, options = {}) {
@@ -533,28 +595,38 @@ async function runAgentTurn(handle, triggerType, context, options = {}) {
   isBusy = true;
   events.broadcast('runner_status', getRunnerStatus());
   try {
-    if (sharedWorld) await hydrateSharedWorldSnapshots(sharedWorld);
-    const { system, user } = await buildAgentPrompt(agent, context, { sharedWorld });
-    const raw = await callProvider(agent, system, user);
-    const { actions: actionList, next_check_in_minutes } = parseJsonResponse(raw);
+    const persistedTurn = options.wakeup?.context?.runner_turn;
+    if (persistedTurn && (!Array.isArray(persistedTurn.actions) || !Array.isArray(persistedTurn.results)
+      || !Number.isInteger(persistedTurn.nextActionIndex)
+      || persistedTurn.nextActionIndex < 0 || persistedTurn.nextActionIndex > persistedTurn.actions.length
+      || persistedTurn.results.length !== persistedTurn.nextActionIndex)) {
+      throw new Error('Cannot safely resume a malformed runner action checkpoint');
+    }
+    let actionList;
+    let next_check_in_minutes;
+    if (persistedTurn) {
+      actionList = persistedTurn.actions;
+      next_check_in_minutes = persistedTurn.next_check_in_minutes ?? null;
+    } else {
+      if (sharedWorld) await hydrateSharedWorldSnapshots(sharedWorld);
+      const { system, user } = await buildAgentPrompt(agent, context, { sharedWorld });
+      if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
+      const raw = await callProvider(agent, system, user);
+      const parsedTurn = parseJsonResponse(raw);
+      actionList = parsedTurn.actions;
+      next_check_in_minutes = parsedTurn.next_check_in_minutes;
+    }
 
     if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
     // Mark unread DMs as seen so the agent doesn't re-answer the same DM on future wakes
     db.markAllDmsReadForRecipient(agent.id);
 
-    const results = [];
+    const results = persistedTurn ? [...persistedTurn.results] : [];
     if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
-    if (!actionList.length) {
-      results.push({ action: 'pass', detail: 'Checked everything; nothing needed right now' });
-    } else {
-      for (const actObj of actionList) {
-        try {
-          results.push(await executeAction(agent, actObj));
-        } catch (actErr) {
-          results.push({ action: actObj?.action || 'error', detail: actErr.message });
-        }
-      }
-    }
+    const nextActionIndex = persistedTurn ? persistedTurn.nextActionIndex : 0;
+    const checkpoint = await executeActionList(agent, { agent, wakeup: options.wakeup, context, turnEpoch }, actionList, results, nextActionIndex, next_check_in_minutes);
+    if (checkpoint.stopped) return { skipped: true, reason: 'Runner stopped during turn' };
+    if (checkpoint.saved === false) throw new Error('Wake receipt lease changed before the action checkpoint could be saved');
 
     const postSnap = computeWorldSnapshot(agent, await computeSharedWorldSnapshot({ includeGitSnapshots: false }));
     if (turnEpoch !== stopEpoch) return { skipped: true, reason: 'Runner stopped during turn' };
@@ -898,7 +970,7 @@ async function drainPendingWakeups() {
     const epoch = stopEpoch;
     let result;
     try {
-      result = await runAgentTurn(agent.handle, claimed.trigger_type, claimed.context);
+      result = await runAgentTurn(agent.handle, claimed.trigger_type, claimed.context, { wakeup: claimed });
       if (started && epoch === stopEpoch) {
         if (result?.ok) {
           db.settleRunnerWakeup(claimed.id, leaseToken, {

@@ -210,7 +210,7 @@ function migrateRunnerWakeIdentities() {
   db.exec('BEGIN IMMEDIATE');
   try {
     const ownership = new Map();
-    for (const row of rows) {
+    const candidates = rows.map(row => {
       const prefix = `${row.agent_handle}:`;
       const identity = row.event_identity || (row.event_key.startsWith(prefix) ? row.event_key.slice(prefix.length) : '');
       let agentId = row.agent_id === null || row.agent_id === undefined ? null : Number(row.agent_id);
@@ -221,16 +221,37 @@ function migrateRunnerWakeIdentities() {
           if (Number.isInteger(dmId) && dmId > 0) agentId = dmRecipient.get(dmId)?.recipient_id || null;
         } catch { /* Unreadable legacy context cannot identify a recipient. */ }
       }
-      update.run(identity, agentId, row.id);
+      const candidate = { id: row.id, identity, agentId };
       if (agentId && identity) {
         const key = `${agentId}:${identity}`;
         const owners = ownership.get(key) || [];
         owners.push(row.id);
         ownership.set(key, owners);
       }
-    }
+      return candidate;
+    });
+    const quarantined = new Set();
     for (const ids of ownership.values()) {
-      if (ids.length > 1) for (const id of ids) db.prepare('UPDATE runner_wake_events SET agent_id = NULL WHERE id = ?').run(id);
+      if (ids.length > 1) for (const id of ids) quarantined.add(id);
+    }
+    for (const candidate of candidates) {
+      if (!candidate.agentId || !candidate.identity || quarantined.has(candidate.id)) continue;
+      const conflict = db.prepare(`SELECT id FROM runner_wake_events
+        WHERE id <> ? AND event_identity = ? AND agent_id IS NOT NULL AND agent_id <> ? LIMIT 1`)
+        .get(candidate.id, candidate.identity, candidate.agentId);
+      if (conflict) {
+        quarantined.add(candidate.id);
+        quarantined.add(conflict.id);
+      }
+    }
+    // Quarantine every conflicting identity before assigning any single row.
+    // Re-runs cannot assign one duplicate ahead of the quarantine update.
+    for (const candidate of candidates) {
+      update.run(
+        candidate.identity,
+        quarantined.has(candidate.id) ? null : candidate.agentId,
+        candidate.id
+      );
     }
     db.exec('COMMIT');
   } catch (error) {
@@ -1485,6 +1506,21 @@ function settleRunnerWakeup(id, leaseToken, {
   return result.changes === 1 ? getRunnerWakeupById(id) : null;
 }
 
+async function checkpointRunnerWakeup(id, leaseToken, { agentId = null, context, allowReleased = false } = {}) {
+  const ownerId = agentId === null || agentId === undefined ? null : Number(agentId);
+  if (!ownerId || !context || typeof context !== 'object' || Array.isArray(context)) return null;
+  const result = db.prepare(`
+    UPDATE runner_wake_events SET context_json = ?, updated_at = ?
+    WHERE id = ? AND agent_id = ? AND (
+      (status = 'running' AND lease_token = ? AND started_at IS NOT NULL)
+      OR (status = 'pending' AND lease_token IS NULL AND started_at IS NULL AND ?)
+    )
+  `).run(
+    JSON.stringify(context), nowIso(), Number(id), ownerId, String(leaseToken), allowReleased ? 1 : 0
+  );
+  return result.changes === 1 ? getRunnerWakeupById(id) : null;
+}
+
 function releaseRunnerBackoffWakeups(agentHandle, nowAt = Date.now(), agentId = null) {
   const ownerId = agentId === null || agentId === undefined
     ? db.prepare('SELECT id FROM profiles WHERE handle = ?').get(normalizeHandle(agentHandle))?.id
@@ -1583,6 +1619,7 @@ module.exports = {
   listRunnerWakeOutcomes,
   claimRunnerWakeup,
   settleRunnerWakeup,
+  checkpointRunnerWakeup,
   releaseRunnerBackoffWakeups,
   recoverRunnerWakeups,
 };

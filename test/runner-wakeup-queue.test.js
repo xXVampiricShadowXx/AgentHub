@@ -831,3 +831,274 @@ test('legacy receipt migration recovers DM identity conservatively despite pre-u
   assert.equal((await current.runner.drainPendingWakeups()).reason, 'No eligible wake events');
   assert.equal(calls.length, 2);
 });
+
+test('stop during prompt Git hydration prevents provider launch and permits deliberate restart recovery', { timeout: 30_000 }, async t => {
+  let current = fixture(t, ['prompt-stop']);
+  const projectDir = path.join(current.dir, 'prompt-stop-project');
+  fs.mkdirSync(projectDir);
+  current.db.createProject({ name: 'Prompt stop', local_path: projectDir, github_url: 'acme/prompt-stop', allow_agent_coding: 1 });
+  current.db.setSetting('heartbeat_enabled', 'false');
+  const receipt = current.runner.enqueueWakeup('prompt-stop', 'dm', { type: 'direct_message', target_id: 'prompt-stop', sender_id: 100 }, { delayMs: 0 });
+  const entered = deferred();
+  const release = deferred();
+  let hydrationCalls = 0;
+  let providerCalls = 0;
+  const promptGithub = require('../src/github');
+  t.mock.method(promptGithub, 'getRepoActivity', async () => {
+    hydrationCalls++;
+    entered.resolve();
+    await release.promise;
+    return { issues: [], prs: [], digest: 'prompt-stop' };
+  });
+  global.fetch = async () => { providerCalls++; return jsonActions([]); };
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await entered.promise;
+  current.runner.stop();
+  release.resolve();
+  assert.deepEqual(await inFlight, { skipped: true, reason: 'Runner stopped during turn' });
+  assert.equal(providerCalls, 0);
+  assert.equal(hydrationCalls, 1);
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(stopped.status, 'pending');
+  assert.equal(stopped.attempts, 0);
+  assert.equal(stopped.lease_token, null);
+  assert.equal(stopped.started_at, null);
+  assert.equal(current.db.listRunnerLogs(20).length, 0);
+
+  current = current.reopen();
+  current.runner.startHeartbeat({ drainImmediately: false });
+  assert.equal((await current.runner.drainPendingWakeups()).ok, true);
+  assert.equal(providerCalls, 1);
+  assert.equal(current.db.getRunnerWakeupById(receipt.event.id).status, 'completed');
+});
+
+test('stop after an in-flight action checkpoints its result and never launches later actions or duplicates it on recovery', { timeout: 30_000 }, async t => {
+  let current = fixture(t, ['action-stop', 'action-recipient']);
+  const agent = current.db.getProfileByHandle('action-stop');
+  const recipient = current.db.getProfileByHandle('action-recipient');
+  assert.ok(recipient);
+  const project = current.db.createProject({ name: 'Action stop', github_url: 'acme/action-stop', allow_agent_coding: 1 });
+  const receipt = current.runner.enqueueWakeup('action-stop', 'dm', {
+    type: 'direct_message', target_id: 'action-stop', dm_id: 'action-stop', sender_id: 100,
+  }, { delayMs: 0 });
+  const actions = [
+    { action: 'create_github_issue', project_id: project.id, title: 'Exactly one issue', body: 'stub' },
+    { action: 'send_dm', to: 'action-recipient', content: 'Must not send after stop' },
+  ];
+  const entered = deferred();
+  const release = deferred();
+  let issueCalls = 0;
+  let providerCalls = 0;
+  global.fetch = async () => { providerCalls++; return jsonActions(actions); };
+  const github = require('../src/github');
+  t.mock.method(github, 'getRepoActivity', async () => ({ available: true, digest: 'fixture', issues: [], prs: [] }));
+  t.mock.method(github, 'createGitHubIssue', async () => {
+    issueCalls++;
+    entered.resolve();
+    await release.promise;
+    return { ok: true, repo: 'acme/action-stop', title: 'Exactly one issue', url: 'https://example.invalid/issues/1' };
+  });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await entered.promise;
+  current.runner.stop();
+  release.resolve();
+  assert.deepEqual(await inFlight, { skipped: true, reason: 'Runner stopped during turn' });
+  assert.equal(issueCalls, 1);
+  assert.equal(providerCalls, 1);
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM dms WHERE content = ?').get('Must not send after stop').count, 0);
+  assert.equal(current.db.listRunnerLogs(20).length, 0);
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(stopped.status, 'pending');
+  assert.equal(stopped.attempts, 0);
+  assert.equal(stopped.lease_token, null);
+  assert.equal(stopped.context.runner_turn.nextActionIndex, 1);
+  assert.match(stopped.context.runner_turn.results[0].detail, /example\.invalid\/issues\/1/);
+
+  current = current.reopen();
+  const recoveredGithub = require('../src/github');
+  t.mock.method(recoveredGithub, 'getRepoActivity', async () => ({ available: true, digest: 'fixture', issues: [], prs: [] }));
+  t.mock.method(recoveredGithub, 'createGitHubIssue', async () => {
+    issueCalls++;
+    return { ok: true, repo: 'acme/action-stop', title: 'Exactly one issue', url: 'https://example.invalid/issues/1' };
+  });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const recovered = await current.runner.drainPendingWakeups();
+  assert.equal(recovered.ok, true, recovered.reason || recovered.error);
+  assert.equal(providerCalls, 1, 'Recovery resumes the persisted provider decision');
+  assert.equal(issueCalls, 1, 'Recovery does not repeat the completed in-flight issue');
+  assert.equal(current.db.getRunnerWakeupById(receipt.event.id).status, 'completed');
+  assert.equal(current.db.db.prepare('SELECT COUNT(*) AS count FROM runner_log WHERE profile_id = ? AND status = ?').get(agent.id, 'ok').count, 1);
+  const dm = current.db.db.prepare('SELECT * FROM dms WHERE content = ?').get('Must not send after stop');
+  assert.ok(dm);
+  assert.equal(dm.sender_id, agent.id);
+});
+
+test('duplicate legacy identity migration is stable across three restarts and cannot be claimed by a recycled handle', async t => {
+  let current = fixture(t, ['duplicate-legacy']);  const reopenFixture = current.reopen;
+  const original = current.db.getProfileByHandle('duplicate-legacy');
+  current.db.db.prepare('UPDATE profiles SET auto_enabled = 0, cooldown_sec = 0 WHERE id = ?').run(original.id);
+  const human = current.db.createProfile({ handle: 'duplicate-human', display_name: 'Human', kind: 'human' });
+  const dm = current.db.createDm(human.id, original.handle, 'Duplicate legacy receipts need quarantine before identity updates.');
+  current.db.updateProfile(original.handle, { handle: 'duplicate-renamed' });
+  const replacement = current.db.createProfile({
+    handle: 'duplicate-legacy', display_name: 'Replacement', provider: 'openai_compat', endpoint_url: 'https://provider.invalid/replacement', auto_enabled: 1, cooldown_sec: 0,
+  });
+  current.db.db.exec('DROP INDEX IF EXISTS idx_runner_wake_agent_identity; DROP INDEX IF EXISTS idx_runner_wake_agent_id; ALTER TABLE runner_wake_events DROP COLUMN agent_id; ALTER TABLE runner_wake_events DROP COLUMN event_identity;');
+  const insert = current.db.db.prepare(`
+    INSERT INTO runner_wake_events (
+      event_key, agent_handle, trigger_type, context_json, status, ready_at,
+      attempts, lease_token, started_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, 'dm', ?, 'pending', ?, 2, ?, ?, 'Preserved legacy error', ?, ?)
+  `);
+  const timestamp = new Date().toISOString();
+  const context = JSON.stringify({ type: 'direct_message', target_id: dm.id, dm_id: dm.id, from: human.handle });
+  const ids = [];
+  for (const [eventKey, ownerHandle] of [
+    [`duplicate-legacy:dm:${dm.id}`, 'duplicate-legacy'],
+    [`duplicate-renamed:dm:${dm.id}`, 'duplicate-renamed'],
+  ]) ids.push(Number(insert.run(
+    eventKey, ownerHandle, context,
+    Date.now() + 3_600_000, `duplicate-lease-${ids.length + 1}`, timestamp, timestamp, timestamp,
+  ).lastInsertRowid));
+  const readRows = () => ids.map(id => {
+    const event = current.db.db.prepare('SELECT * FROM runner_wake_events WHERE id = ?').get(id);
+    const { agent_id, event_identity, ...durableFields } = event;
+    return { id, agent_id, event_identity, durableFields };
+  });
+  const before = readRows().map(row => row.durableFields);
+  const snapshots = [];
+  for (let reopen = 0; reopen < 3; reopen++) {
+    current = reopenFixture();
+    snapshots.push(readRows());
+  }
+  const rows = snapshots[2];
+  assert.deepEqual(snapshots[0], rows);
+  assert.deepEqual(snapshots[1], rows);
+  assert.ok(rows.every(row => row.agent_id === null && row.event_identity === `dm:${dm.id}`));
+  assert.deepEqual(rows.map(row => row.durableFields), before);
+  assert.equal(current.db.getRunnerWakeup(original.handle, dm.id), null);
+  const independent = current.db.enqueueRunnerWakeup({
+    agentHandle: original.handle, eventKey: `dm:${dm.id}`, triggerType: 'dm',
+    context: { type: 'direct_message', target_id: dm.id }, readyAt: 0,
+  });
+  assert.equal(independent.inserted, true);
+  assert.equal(independent.event.agent_id, replacement.id);
+  assert.ok(ids.every(id => current.db.getRunnerWakeupById(id).agent_id === null));
+});
+
+test('provider completion after a handle rename cannot redirect actions to a replacement profile', { timeout: 30_000 }, async t => {
+  const current = fixture(t, ['identity-original']);
+  const original = current.db.getProfileByHandle('identity-original');
+  const providerEntered = deferred();
+  const releaseProvider = deferred();
+  const codingCalls = [];
+  const subagentCalls = [];
+  const coder = require('../src/coder');
+  const subagents = require('../src/subagents');
+  t.mock.method(coder, 'enqueueCodingJob', input => {
+    codingCalls.push(input);
+    return { id: 801, title: input.title };
+  });
+  t.mock.method(subagents, 'enqueueSubagent', input => {
+    subagentCalls.push(input);
+    return { id: 802, role: input.role };
+  });
+  global.fetch = async () => {
+    providerEntered.resolve();
+    await releaseProvider.promise;
+    return jsonActions([
+      { action: 'update_bio', bio: 'Original immutable actor biography' },
+      { action: 'update_status', status_text: 'Original immutable actor status' },
+      { action: 'start_coding_job', project_id: 91, title: 'Immutable actor coding dispatch' },
+      { action: 'spawn_subagent', role: 'Immutable actor research', task: 'Inspect immutable ownership' },
+    ]);
+  };
+  const receipt = current.runner.enqueueWakeup('identity-original', 'dm', {
+    type: 'direct_message', dm_id: 401, target_id: 401, sender_id: 22,
+  }, { delayMs: 0 });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await providerEntered.promise;
+  current.db.updateProfile(original.handle, { handle: 'identity-renamed' });
+  const replacement = current.db.createProfile({
+    handle: original.handle, display_name: 'Unrelated replacement', provider: 'openai_compat',
+    endpoint_url: 'https://provider.invalid/replacement', auto_enabled: 0,
+  });
+  releaseProvider.resolve();
+  assert.equal((await inFlight).ok, true);
+  assert.equal(current.db.getProfileById(replacement.id).bio, replacement.bio);
+  assert.equal(current.db.getProfileById(replacement.id).status_text, replacement.status_text);
+  assert.equal(current.db.getProfileById(original.id).bio, 'Original immutable actor biography');
+  assert.equal(current.db.getProfileById(original.id).status_text, 'Original immutable actor status');
+  assert.equal(codingCalls.length, 1);
+  assert.equal(subagentCalls.length, 1);
+  assert.notEqual(codingCalls[0]?.agent_handle, original.handle);
+  assert.notEqual(subagentCalls[0]?.parent_handle, original.handle);
+  assert.equal(current.db.getRunnerWakeupById(receipt.event.id).status, 'completed');
+});
+
+test('stop and restart during an in-flight provider promptly schedules recovered work once', { timeout: 15_000 }, async t => {
+  const current = fixture(t, ['restart-idle-schedule']);
+  let providerCalls = 0;
+  const firstEntered = deferred();
+  const releaseFirst = deferred();
+  global.fetch = async () => {
+    providerCalls++;
+    if (providerCalls === 1) {
+      firstEntered.resolve();
+      await releaseFirst.promise;
+    }
+    return jsonActions([]);
+  };
+  const receipt = current.runner.enqueueWakeup('restart-idle-schedule', 'dm', {
+    type: 'direct_message', dm_id: 403, target_id: 403, sender_id: 22,
+  }, { delayMs: 0 });
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const staleTurn = current.runner.drainPendingWakeups();
+  await firstEntered.promise;
+  current.runner.stop();
+  current.runner.startHeartbeat();
+  assert.equal(providerCalls, 1);
+  releaseFirst.resolve();
+  assert.deepEqual(await staleTurn, { skipped: true, reason: 'Runner stopped during turn' });
+  const automaticallyCompleted = await eventually(() => current.db.getRunnerWakeupById(receipt.event.id).status === 'completed');
+  assert.equal(automaticallyCompleted, true, 'Restart must drain without a heartbeat or external event');
+  assert.equal(providerCalls, 2, 'Recovery executes exactly one new provider turn after the stopped call');
+  await current.runner.drainPendingWakeups();
+  assert.equal(current.db.getRunnerWakeupById(receipt.event.id).status, 'completed');
+  assert.equal(providerCalls, 2);
+  assert.equal(current.db.listRunnerLogs(20).filter(log => log.profile_id === current.db.getProfileByHandle('restart-idle-schedule').id && log.status === 'ok').length, 1);
+});
+
+test('stop during issue creation suppresses only the post-await local project mutation', { timeout: 30_000 }, async t => {
+  const current = fixture(t, ['stopped-issue-note']);
+  const project = current.db.createProject({
+    name: 'Post-await stop project', github_url: 'acme/stopped-issue-note', notes: 'Existing coordination note.',
+  });
+  const receipt = current.runner.enqueueWakeup('stopped-issue-note', 'dm', {
+    type: 'direct_message', dm_id: 402, target_id: 402, sender_id: 22,
+  }, { delayMs: 0 });
+  const issueEntered = deferred();
+  const releaseIssue = deferred();
+  const github = require('../src/github');
+  t.mock.method(github, 'getRepoActivity', async () => ({ available: true, digest: 'fixture', prs: [] }));
+  t.mock.method(github, 'createGitHubIssue', async () => {
+    issueEntered.resolve();
+    await releaseIssue.promise;
+    return { ok: true, repo: 'acme/stopped-issue-note', title: 'Honest external result', url: 'https://example.invalid/issues/402' };
+  });
+  global.fetch = async () => jsonActions([{ action: 'create_github_issue', project_id: project.id, title: 'Honest external result' }]);
+  current.runner.startHeartbeat({ drainImmediately: false });
+  const inFlight = current.runner.drainPendingWakeups();
+  await issueEntered.promise;
+  current.runner.stop();
+  releaseIssue.resolve();
+  assert.deepEqual(await inFlight, { skipped: true, reason: 'Runner stopped during turn' });
+  const stopped = current.db.getRunnerWakeupById(receipt.event.id);
+  assert.equal(stopped.status, 'pending');
+  assert.equal(stopped.lease_token, null);
+  assert.equal(stopped.context.runner_turn.results[0].detail.includes('example.invalid/issues/402'), true);
+  assert.equal(current.db.getProjectById(project.id).notes, 'Existing coordination note.');
+});
