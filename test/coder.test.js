@@ -175,6 +175,58 @@ test('PR Markdown limits discard incomplete items without cutting neighboring te
   assert.ok(!prBody({ stderr: 'This is a CLI diagnostic, not a PR description.' }).includes('CLI diagnostic'));
 });
 
+test('PR paths retain HTTP routes and parameters but reject machine directories and links', () => {
+  const body = prBody({ stdout: `AGENTHUB_PR: ${JSON.stringify({
+    summary: 'Keep endpoint changes and their verification visible. Do not expose machine paths.',
+    changes: [
+      'Added `GET /api/health` and `GET /users/:id`.',
+      'Documented [the health endpoint](/api/health) and `/users/:id/permissions`.',
+      'Discarded /home/runner/agenthub-worktrees/job-9/README.md.',
+      'Discarded /usr/local/lib/agenthub/job-9.log.',
+      'Discarded [a private config](/etc/agenthub/credentials).',
+    ],
+    verification: [
+      'Tested `GET /api/health` successfully.',
+      'Verified `GET /users/:id` returns the requested record.',
+    ],
+  })}` });
+
+  assert.ok(body.includes('- Added `GET /api/health` and `GET /users/:id`.'));
+  assert.ok(body.includes('- Documented [the health endpoint](/api/health) and `/users/:id/permissions`.'));
+  assert.ok(body.includes('- Tested `GET /api/health` successfully.'));
+  assert.ok(body.includes('- Verified `GET /users/:id` returns the requested record.'));
+  assert.doesNotMatch(body, /runner\/|\/usr\/local|\/etc\/agenthub/);
+});
+
+test('PR Markdown accepts matching code fences and rejects malformed fences', () => {
+  const valid = prBody({ stdout: `AGENTHUB_PR: ${JSON.stringify({
+    summary: 'Preserve this complete fenced block. Keep the whole valid Markdown item.',
+    changes: ['```js\nconst intact = true;\n```', '```js\nconst route = "/api/health";\n```', '~~~~text\nnode --test\n~~~~'],
+    verification: ['```js\nwatch.pause();\n```', '`node --test` passed.', 'Tested `GET /api/health` successfully.'],
+  })}` });
+  assert.ok(valid.includes('- ```js\nconst intact = true;\n```'));
+  assert.equal(valid.includes('See the Files changed tab for details.'), false);
+  assert.ok(valid.includes('- ```js\nconst route = "/api/health";\n```'));
+  assert.ok(valid.includes('- ```js\nwatch.pause();\n```'));
+  assert.ok(valid.includes('~~~~'));
+
+  for (const malformed of [
+    '```js\nwatch.pause();\n',
+    '```js\nwatch.pause();\n~~~',
+    '````js\nwatch.pause();\n```',
+    '~~~~text\nnode --test\n~~~',
+    '```js\nwatch.pause();\n``` trailing',
+  ]) {
+    const body = prBody({ stdout: `AGENTHUB_PR: ${JSON.stringify({
+      summary: 'Invalid incomplete Markdown should not break the report.',
+      changes: [malformed],
+    })}` });
+    assert.ok(body.includes('See the Files changed tab for details.'));
+    assert.ok(!body.includes('const route ='));
+    assert.ok(!body.includes('- ```js'));
+  }
+});
+
 test('buildBaseBranchName formats issue and non-issue jobs consistently', () => {
   assert.equal(
     coder.buildBaseBranchName('codex', { id: 1, issue_number: 8, title: 'Fix Codex CLI flags' }),
@@ -565,6 +617,8 @@ test('the coding runner sends a complete structured PR body with repository-rela
     assert.notEqual(cwd, env.repoPath);
     assert.match(prompt, /AGENTHUB_PR:/);
     assert.match(prompt, /"summary" \(2-4 sentences about the issue and implementation\)/);
+    assert.match(prompt, /"changes" \(an array of short description strings\)/);
+    assert.match(prompt, /"verification" \(an array of short strings, each naming a check and its result, including failures or checks not run\)/);
     assert.match(prompt, /Use repository-relative filenames only/);
     assert.match(prompt, /recovery worktree details/);
     fs.mkdirSync(path.join(cwd, 'file paths'), { recursive: true });

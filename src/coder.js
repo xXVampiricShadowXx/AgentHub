@@ -34,8 +34,8 @@ function readPrReport({ stdout } = {}) {
 
 // Local links keep their useful label. A remaining local path rejects the
 // whole item so ordinary words, Windows commands, and issue references survive.
-const LOCAL_LINK = /!?\[([^\]\n]+)\]\(\s*<?(?:[a-z]:[\\/]|\\\\|file:|~?[\\/]|\/(?:home|users|tmp|private|var|mnt|opt|root|etc)\/)(?:[^()\n]|\([^()\n]*\))*\)/i;
-const LOCAL_PATH = /\b[a-z]:[\\/]|\\\\\S|\bfile:\S|(?:^|[\s`"'(<:=])~[\\/]\S|(?:^|[\s`"'(<:=])\/(?:home|users|tmp|private|var|mnt|opt|root|etc)\/\S|(?:^|[\s`"'(<])\/(?!\/)\S/im;
+const LOCAL_LINK = /!?\[([^\]\n]+)\]\(\s*<?(?:[a-z]:[\\/]|\\\\|file:|~[\\/]|\/(?:home|tmp|private|var|mnt|opt|root|etc|usr)\/)(?:[^()\n]|\([^()\n]*\))*\)/i;
+const LOCAL_PATH = /\b[a-z]:[\\/]|\\\\\S|\bfile:\S|(?:^|[\s`"'(<:=])~[\\/]\S|(?:^|[\s`"'(<:=])\/(?:home|tmp|private|var|mnt|opt|root|etc|usr)\/\S/im;
 
 function normalizePrText(value, limit = 1200) {
   if (typeof value !== 'string') return '';
@@ -49,14 +49,19 @@ function normalizePrText(value, limit = 1200) {
 }
 
 function isBalancedPrMarkdown(text) {
-  let codeFence = false;
+  let codeFence = null;
   for (const line of text.split('\n')) {
-    if (/^\s*(?:```|~~~)/.test(line)) {
-      if (codeFence) return false; // Nested or mismatched fences are not safe to guess at.
-      codeFence = !codeFence;
+    const fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (codeFence) {
+      if (!fence || fence[2].trim()) continue;
+      if (fence[1][0] !== codeFence.marker || fence[1].length < codeFence.length) return false;
+      codeFence = null;
       continue;
     }
-    if (codeFence) continue;
+    if (fence) {
+      codeFence = { marker: fence[1][0], length: fence[1].length };
+      continue;
+    }
 
     const brackets = [];
     let inInlineCode = false;
@@ -565,7 +570,7 @@ async function executeJob(job, { localOnly = false, verify, dependencies = {} } 
       localOnly
         ? '4. This is a local check. Do not commit, switch branches, touch main, push, send messages or open/merge PRs. AgentHub will make a local commit only.'
         : '4. Do not switch branches, touch main, push, merge or enable auto-merge. AgentHub will commit, push, and open a PR for Valarie to review.',
-      `5. When finished, output one line starting with ${PR_REPORT_PREFIX} followed by a JSON object. Use "summary" (2-4 sentences about the issue and implementation), "changes" (an array of short descriptions), and "verification" (checks with their results, including failures or checks not run). Use repository-relative filenames only. Do not use headings, local links or paths, logs, recovery worktree details, or issue-closing lines in the JSON values.`,
+      `5. When finished, output one line starting with ${PR_REPORT_PREFIX} followed by a JSON object. Use "summary" (2-4 sentences about the issue and implementation), "changes" (an array of short description strings), and "verification" (an array of short strings, each naming a check and its result, including failures or checks not run). Use repository-relative filenames only. Do not use headings, local links or paths, logs, recovery worktree details, or issue-closing lines in the JSON values.`,
     ]
       .filter(Boolean)
       .join('\n');
